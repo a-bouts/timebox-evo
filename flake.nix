@@ -1,7 +1,7 @@
 {
   description = "Local control library and CLI for the Divoom Timebox Evo over Bluetooth (no cloud)";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
 
   outputs = {
     self,
