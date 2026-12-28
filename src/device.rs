@@ -143,6 +143,11 @@ impl Divoom {
         self.send(protocol::CMD_SET_VIEW, &payload)
     }
 
+    /// Switch to the visualization channel (`45 04 TT`).
+    pub fn set_visualization(&mut self, index: u8) -> Result<()> {
+        self.send(protocol::CMD_SET_VIEW, &visualization_payload(index))
+    }
+
     /// Switch to the VJ effects channel with effect 0..=15 (node-divoom-timebox-evo
     /// `VJEffectType`: 0 = Sparkles, 1 = Lava, ... 15 = RainbowShapes).
     pub fn set_vj(&mut self, effect: u8) -> Result<()> {
@@ -224,6 +229,11 @@ pub fn light_payload(r: u8, g: u8, b: u8, brightness: u8, effect: u8, power: boo
     ]
 }
 
+/// `0x45` payload for the visualization channel: `[0x04, index]`.
+pub fn visualization_payload(index: u8) -> [u8; 2] {
+    [0x04, index]
+}
+
 /// `0x45` payload for the VJ effects channel: `[0x03, effect]`.
 pub fn vj_payload(effect: u8) -> [u8; 2] {
     [0x03, effect.min(15)]
@@ -280,6 +290,18 @@ mod tests {
         assert_eq!(
             frame(0x45, &p),
             "01 0d 00 45 01 0a 14 1e 64 00 01 00 00 00 f4 00 02"
+        );
+    }
+
+    #[test]
+    fn visualization_frame() {
+        assert_eq!(
+            frame(0x45, &visualization_payload(0)),
+            "01 05 00 45 04 00 4e 00 02"
+        );
+        assert_eq!(
+            frame(0x45, &visualization_payload(7)),
+            "01 05 00 45 04 07 55 00 02"
         );
     }
 
