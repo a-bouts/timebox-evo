@@ -9,6 +9,9 @@ pub const END: u8 = 0x02;
 
 // Command bytes (Timebox Evo / Divoom classic protocol)
 pub const CMD_SET_DATE_TIME: u8 = 0x18;
+pub const CMD_SET_HOT: u8 = 0x26;
+pub const CMD_SET_TIME_TYPE: u8 = 0x2d;
+pub const CMD_SET_ALARM: u8 = 0x43;
 pub const CMD_SET_VIEW: u8 = 0x45;
 pub const CMD_GET_VIEW: u8 = 0x46;
 pub const CMD_SET_BRIGHTNESS: u8 = 0x74;
