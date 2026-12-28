@@ -1,6 +1,6 @@
 use crate::protocol;
 use crate::transport::{self, Io, Stream};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::time::{Duration, Instant};
 
 /// After sending a command we immediately query the state (`46`) and wait for its
@@ -204,6 +204,12 @@ impl Divoom {
         )
     }
 
+    /// Send a frame without the `46` state confirmation (used for auxiliary settings
+    /// like `0x2d` time-type and `0x26` hot, which are not separately acknowledged).
+    pub fn send_without_confirm(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
+        self.send_frame(cmd, payload)
+    }
+
     pub fn raw(&mut self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>> {
         self.send_and_read(cmd, payload)
     }
@@ -285,6 +291,82 @@ fn take_state_ack(buf: &mut Vec<u8>) -> bool {
 /// `0x45` payload for the visualization channel: `[0x04, index]`.
 pub fn visualization_payload(index: u8) -> [u8; 2] {
     [0x04, index]
+}
+
+/// `0x2d` payload: `[0x01]` for 24-hour clock, `[0x00]` for 12-hour.
+pub fn time_type_payload(twenty_four: bool) -> [u8; 1] {
+    [u8::from(twenty_four)]
+}
+
+/// `0x26` payload: `[0x01]` to enable the "hot" indicator on the clock.
+pub fn hot_payload(hot: bool) -> [u8; 1] {
+    [u8::from(hot)]
+}
+
+/// `0x45` clock view payload matching hass-divoom `show_clock` and pixel-studio:
+/// `[0x00, 24h, style, 0x01 (show time), weather, temp, calendar, rgb?]`.
+pub fn clock_payload(
+    style: u8,
+    twenty_four: bool,
+    weather: bool,
+    temp: bool,
+    calendar: bool,
+    color: Option<[u8; 3]>,
+) -> Vec<u8> {
+    let mut payload = vec![
+        0x00,
+        u8::from(twenty_four),
+        style.min(15),
+        0x01,
+        u8::from(weather),
+        u8::from(temp),
+        u8::from(calendar),
+    ];
+    if let Some([r, g, b]) = color {
+        payload.extend_from_slice(&[r, g, b]);
+    }
+    payload
+}
+
+/// FM radio frequency as two bytes matching hass-divoom `_parse_frequency`:
+/// `[v % 100, v / 100]` with `v = round(MHz * 10)`.
+pub fn frequency_bytes(frequency_mhz: f32) -> Result<[u8; 2]> {
+    if !frequency_mhz.is_finite() || !(0.0..=199.9).contains(&frequency_mhz) {
+        return Err(anyhow!(
+            "frequency must be 0..=199.9 MHz, got {frequency_mhz}"
+        ));
+    }
+    let v = (frequency_mhz * 10.0).round() as u16;
+    Ok([(v % 100) as u8, (v / 100) as u8])
+}
+
+/// `0x43` payload matching hass-divoom `show_alarm`:
+/// `[slot, enable, hour, min, weekbits, alarm_mode, trigger_mode, freq_lo, freq_hi, volume]`.
+/// Weekday bits: sun=1, mon=2, tue=4, wed=8, thu=16, fri=32, sat=64.
+#[allow(clippy::too_many_arguments)]
+pub fn alarm_payload(
+    slot: u8,
+    hour: u8,
+    minute: u8,
+    weekdays: u8,
+    alarm_mode: u8,
+    trigger_mode: u8,
+    frequency: [u8; 2],
+    volume: u8,
+    enabled: bool,
+) -> [u8; 10] {
+    [
+        slot.min(2),
+        u8::from(enabled),
+        hour,
+        minute,
+        weekdays,
+        alarm_mode,
+        trigger_mode,
+        frequency[0],
+        frequency[1],
+        volume.min(100),
+    ]
 }
 
 /// `0x45` payload for the scoreboard channel: `[0x06, 0x00, red_lo, red_hi, blue_lo, blue_hi]`.
@@ -382,6 +464,51 @@ mod tests {
         assert_eq!(
             frame(0x45, &scoreboard_payload(12, 34)),
             "01 09 00 45 06 00 0c 00 22 00 82 00 02"
+        );
+    }
+
+    #[test]
+    fn clock_frames() {
+        assert_eq!(
+            frame(0x45, &clock_payload(0, false, false, false, false, None)),
+            "01 0a 00 45 00 00 00 01 00 00 00 50 00 02"
+        );
+        assert_eq!(
+            frame(
+                0x45,
+                &clock_payload(3, true, true, false, false, Some([0xff, 0x00, 0x80]))
+            ),
+            "01 0d 00 45 00 01 03 01 01 00 00 ff 00 80 d7 01 02"
+        );
+        assert_eq!(
+            frame(0x2d, &time_type_payload(true)),
+            "01 04 00 2d 01 32 00 02"
+        );
+        assert_eq!(frame(0x26, &hot_payload(false)), "01 04 00 26 00 2a 00 02");
+    }
+
+    #[test]
+    fn alarm_frame() {
+        assert_eq!(frequency_bytes(102.5).unwrap(), [25, 10]);
+        assert_eq!(frequency_bytes(95.5).unwrap(), [55, 9]);
+        assert!(frequency_bytes(200.0).is_err());
+        assert!(frequency_bytes(f32::NAN).is_err());
+        assert_eq!(
+            frame(
+                0x43,
+                &alarm_payload(
+                    1,
+                    7,
+                    30,
+                    0x0a,
+                    0,
+                    0,
+                    frequency_bytes(102.5).unwrap(),
+                    70,
+                    true
+                )
+            ),
+            "01 0d 00 43 01 01 07 1e 0a 00 00 19 0a 46 ea 00 02"
         );
     }
 }

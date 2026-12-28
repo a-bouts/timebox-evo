@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use std::time::Duration;
-use timebox_evo::device::{Divoom, Target};
+use timebox_evo::device::{self, Divoom, Target};
 use timebox_evo::protocol;
 use timebox_evo::resolve;
 use timebox_evo::server::{self, Endpoint};
@@ -102,6 +102,57 @@ enum Command {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
         brightness: u8,
     },
+    /// Configure and show the clock view
+    Clock {
+        /// Clock style (0-15: 0=full screen, 5=analog round)
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
+        style: u8,
+        /// Use 24-hour format (sends 0x2d and sets the 24h flag)
+        #[arg(long = "24h")]
+        twenty_four: bool,
+        /// Show weather
+        #[arg(long)]
+        weather: bool,
+        /// Show temperature
+        #[arg(long)]
+        temp: bool,
+        /// Show calendar
+        #[arg(long)]
+        calendar: bool,
+        /// Clock color as three RGB values (R G B)
+        #[arg(long, num_args = 3, value_names = ["R", "G", "B"], value_parser = clap::value_parser!(u8))]
+        color: Option<Vec<u8>>,
+        /// Show the "hot" indicator (0x26)
+        #[arg(long)]
+        hot: bool,
+    },
+    /// Configure an alarm slot
+    Alarm {
+        /// Alarm slot (0-2)
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=2))]
+        slot: u8,
+        /// Alarm time HH:MM (enables the slot)
+        #[arg(long, conflicts_with = "off")]
+        time: Option<String>,
+        /// Disable the alarm slot
+        #[arg(long)]
+        off: bool,
+        /// Repeat weekdays: sun,mon,tue,wed,thu,fri,sat (also all,weekdays,weekend)
+        #[arg(long)]
+        weekdays: Option<String>,
+        /// Alarm volume (0-100)
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
+        volume: u8,
+        /// Alarm mode (raw byte, default 0)
+        #[arg(long, default_value_t = 0)]
+        mode: u8,
+        /// Trigger mode (raw byte, default 0)
+        #[arg(long, default_value_t = 0)]
+        trigger: u8,
+        /// FM wake-up frequency in MHz (0-199.9)
+        #[arg(long)]
+        frequency: Option<f32>,
+    },
     /// Send a raw command (hex), e.g. --cmd 74 --payload 32
     Raw {
         /// Command byte in hex (e.g. 74)
@@ -188,7 +239,14 @@ fn parse_command_line(line: &str) -> Result<Command> {
     let command = ServerCommand::try_parse_from(argv)
         .map_err(|err| anyhow!("{err}"))?
         .command;
-    match &command {
+    validate_command(&command)?;
+    Ok(command)
+}
+
+/// Validate command arguments without any Bluetooth I/O (so bad arguments never
+/// trigger a reconnect in `--serve`).
+fn validate_command(command: &Command) -> Result<()> {
+    match command {
         Command::Channel { name, value, blue } => {
             prepare_channel(name, *value, *blue)?;
         }
@@ -196,9 +254,28 @@ fn parse_command_line(line: &str) -> Result<Command> {
             parse_hex_byte(cmd)?;
             parse_hex_bytes(payload)?;
         }
+        Command::Clock { color: Some(c), .. } if c.len() != 3 => {
+            return Err(anyhow!("--color needs three RGB values"));
+        }
+        Command::Alarm {
+            time,
+            weekdays,
+            frequency,
+            ..
+        } => {
+            if let Some(t) = time {
+                parse_hh_mm(t)?;
+            }
+            if let Some(w) = weekdays {
+                parse_weekdays(w)?;
+            }
+            if let Some(f) = frequency {
+                device::frequency_bytes(*f)?;
+            }
+        }
         _ => {}
     }
-    Ok(command)
+    Ok(())
 }
 
 /// Serialize a CLI command into the single-line format understood by `--serve`.
@@ -222,6 +299,70 @@ fn command_line(command: &Command) -> String {
             b,
             brightness,
         } => format!("light {r} {g} {b} --brightness {brightness}"),
+        Command::Clock {
+            style,
+            twenty_four,
+            weather,
+            temp,
+            calendar,
+            color,
+            hot,
+        } => {
+            let mut line = format!("clock --style {style}");
+            if *twenty_four {
+                line.push_str(" --24h");
+            }
+            if *weather {
+                line.push_str(" --weather");
+            }
+            if *temp {
+                line.push_str(" --temp");
+            }
+            if *calendar {
+                line.push_str(" --calendar");
+            }
+            if let Some(c) = color {
+                line.push_str(&format!(" --color {} {} {}", c[0], c[1], c[2]));
+            }
+            if *hot {
+                line.push_str(" --hot");
+            }
+            line
+        }
+        Command::Alarm {
+            slot,
+            time,
+            off,
+            weekdays,
+            volume,
+            mode,
+            trigger,
+            frequency,
+        } => {
+            let mut line = format!("alarm --slot {slot}");
+            if let Some(t) = time {
+                line.push_str(&format!(" --time {t}"));
+            }
+            if *off {
+                line.push_str(" --off");
+            }
+            if let Some(w) = weekdays {
+                line.push_str(&format!(" --weekdays {w}"));
+            }
+            if *volume != 100 {
+                line.push_str(&format!(" --volume {volume}"));
+            }
+            if *mode != 0 {
+                line.push_str(&format!(" --mode {mode}"));
+            }
+            if *trigger != 0 {
+                line.push_str(&format!(" --trigger {trigger}"));
+            }
+            if let Some(f) = frequency {
+                line.push_str(&format!(" --frequency {f}"));
+            }
+            line
+        }
         Command::Raw { cmd, payload } => {
             if payload.is_empty() {
                 format!("raw --cmd {cmd}")
@@ -269,6 +410,73 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
             Ok(format!(
                 "light set to rgb({r},{g},{b}) brightness {brightness}%"
             ))
+        }
+        Command::Clock {
+            style,
+            twenty_four,
+            weather,
+            temp,
+            calendar,
+            color,
+            hot,
+        } => {
+            if *twenty_four {
+                dev.send_without_confirm(
+                    protocol::CMD_SET_TIME_TYPE,
+                    &device::time_type_payload(true),
+                )?;
+            }
+            let rgb = color.as_ref().map(|c| [c[0], c[1], c[2]]);
+            dev.send(
+                protocol::CMD_SET_VIEW,
+                &device::clock_payload(*style, *twenty_four, *weather, *temp, *calendar, rgb),
+            )?;
+            if *hot {
+                dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(true))?;
+                dev.ping()?;
+            }
+            Ok(format!(
+                "clock set to style {style} ({}-hour)",
+                if *twenty_four { 24 } else { 12 }
+            ))
+        }
+        Command::Alarm {
+            slot,
+            time,
+            off,
+            weekdays,
+            volume,
+            mode,
+            trigger,
+            frequency,
+        } => {
+            let (enabled, hour, minute) = match time {
+                Some(t) => {
+                    let (h, m) = parse_hh_mm(t)?;
+                    (true, h, m)
+                }
+                None => (false, 0, 0),
+            };
+            let _ = off; // clap forbids combining --off with --time
+            let bits = match weekdays {
+                Some(w) => parse_weekdays(w)?,
+                None => 0,
+            };
+            let freq = match frequency {
+                Some(f) => device::frequency_bytes(*f)?,
+                None => [0, 0],
+            };
+            dev.send(
+                protocol::CMD_SET_ALARM,
+                &device::alarm_payload(
+                    *slot, hour, minute, bits, *mode, *trigger, freq, *volume, enabled,
+                ),
+            )?;
+            Ok(if enabled {
+                format!("alarm slot {slot} set to {hour:02}:{minute:02}")
+            } else {
+                format!("alarm slot {slot} disabled")
+            })
         }
         Command::Raw { cmd, payload } => {
             let cmd_byte = parse_hex_byte(cmd)?;
@@ -408,6 +616,45 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
     parts.iter().map(|p| parse_hex_byte(p)).collect()
 }
 
+fn parse_hh_mm(s: &str) -> Result<(u8, u8)> {
+    let mut parts = s.split(':');
+    let hour = parts.next().and_then(|p| p.parse::<u8>().ok());
+    let minute = parts.next().and_then(|p| p.parse::<u8>().ok());
+    match (hour, minute, parts.next()) {
+        (Some(h), Some(m), None) if h <= 23 && m <= 59 => Ok((h, m)),
+        _ => Err(anyhow!("invalid time '{s}': expected HH:MM (00:00..23:59)")),
+    }
+}
+
+/// Weekday bitmask matching hass-divoom `show_alarm`: sun=1 .. sat=64.
+fn parse_weekdays(s: &str) -> Result<u8> {
+    let mut bits = 0u8;
+    for token in s.split(',').map(str::trim) {
+        let mask = match token.to_ascii_lowercase().as_str() {
+            "sun" | "sunday" => 1,
+            "mon" | "monday" => 2,
+            "tue" | "tuesday" => 4,
+            "wed" | "wednesday" => 8,
+            "thu" | "thursday" => 16,
+            "fri" | "friday" => 32,
+            "sat" | "saturday" => 64,
+            "all" | "*" => 0x7f,
+            "weekdays" => 0x3e,
+            "weekend" => 0x41,
+            other => {
+                return Err(anyhow!(
+                "unknown weekday '{other}' (use sun,mon,tue,wed,thu,fri,sat,all,weekdays,weekend)"
+            ))
+            }
+        };
+        bits |= mask;
+    }
+    if bits == 0 {
+        return Err(anyhow!("empty weekday list"));
+    }
+    Ok(bits)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -498,6 +745,16 @@ mod tests {
                 "raw --cmd 45 --payload \"04 00\"",
                 "raw --cmd 45 --payload \"04 00\"",
             ),
+            ("clock", "clock --style 0"),
+            (
+                "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
+                "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
+            ),
+            (
+                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70 --frequency 102.5",
+                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70 --frequency 102.5",
+            ),
+            ("alarm --slot 2 --off", "alarm --slot 2 --off"),
         ];
         for (line, expected) in cases {
             let parsed = parse_command_line(line).unwrap();
@@ -505,5 +762,24 @@ mod tests {
         }
         assert!(parse_command_line("channel vj").is_err());
         assert!(parse_command_line("raw --cmd zz").is_err());
+        assert!(parse_command_line("clock --style 16").is_err());
+        assert!(parse_command_line("alarm --time 25:00").is_err());
+        assert!(parse_command_line("alarm --weekdays foo").is_err());
+        assert!(parse_command_line("alarm --frequency 250").is_err());
+    }
+
+    #[test]
+    fn time_and_weekday_parsing() {
+        assert_eq!(parse_hh_mm("07:30").unwrap(), (7, 30));
+        assert_eq!(parse_hh_mm("23:59").unwrap(), (23, 59));
+        assert!(parse_hh_mm("24:00").is_err());
+        assert!(parse_hh_mm("7:60").is_err());
+        assert!(parse_hh_mm("07").is_err());
+        assert_eq!(parse_weekdays("sun,mon,tue,wed,thu,fri,sat").unwrap(), 0x7f);
+        assert_eq!(parse_weekdays("mon,wed").unwrap(), 0x0a);
+        assert_eq!(parse_weekdays("weekdays").unwrap(), 0x3e);
+        assert_eq!(parse_weekdays("weekend").unwrap(), 0x41);
+        assert!(parse_weekdays("").is_err());
+        assert!(parse_weekdays("mon,xyz").is_err());
     }
 }
