@@ -37,7 +37,7 @@ nix build .#timebox-evo
 ## Usage
 
 ```sh
-timebox-evo --name <NAME> [--escape] [--timeout 5] <command>
+timebox-evo --name <NAME> [--escape] [--timeout 5] [--hold 0] <command>
 ```
 
 Target selection (one of):
@@ -76,6 +76,7 @@ dev.set_brightness(50)?;
 - Name resolution scans `/dev/cu.*`/`/dev/tty.*` (and `rfcomm*`) for a device name containing the given name (case/sep-insensitive). On macOS, prefer the `cu.*` device (used automatically).
 - Default RFCOMM channel is `1` (Timebox Evo). Classic Timebox Mini uses channel `4` (`--channel 4`, Linux `--mac` mode).
 - `--escape` enables legacy byte-stuffing for older Timebox firmware (usually not needed on the Evo).
+- `--hold <SECONDS>` keeps the Bluetooth connection open after the command. The Evo shows its Bluetooth logo whenever no SPP client is connected, so a persistent connection (e.g. a future `serve` mode) is needed to keep the chosen view on screen.
 - `--dry-run` prints the encoded frame(s) in hex without opening the connection (name resolution is skipped if no device is present).
 - Protocol reference: framing/checksum compatible with the `hass-divoom` / node-divoom-timebox-evo ecosystem (no cloud).
 

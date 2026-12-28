@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     timeout: u64,
 
+    /// Keep the connection open for N seconds after the command (avoids the Bluetooth logo)
+    #[arg(long, default_value_t = 0)]
+    hold: u64,
+
     /// Print the encoded frames without opening the connection
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -148,6 +152,11 @@ fn main() -> Result<()> {
                 }
             }
         }
+    }
+
+    if cli.hold > 0 && !cli.dry_run {
+        eprintln!("holding connection for {}s...", cli.hold);
+        std::thread::sleep(Duration::from_secs(cli.hold));
     }
 
     Ok(())
