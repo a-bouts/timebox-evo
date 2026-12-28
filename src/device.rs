@@ -3,14 +3,16 @@ use crate::transport::{self, Io, Stream};
 use anyhow::Result;
 use std::time::Duration;
 
-/// Give the firmware a moment to process a command before the RFCOMM channel closes.
-/// Closing the socket immediately after a view change can leave the Evo stuck on the
+/// Short read window after sending a frame: keeps the RFCOMM channel open until the
+/// firmware has processed the command (and lets us consume any acknowledgement/status).
+/// Closing the socket immediately after a view change can leave the Evo on the
 /// Bluetooth logo until reboot.
-const POST_SEND_DELAY: Duration = Duration::from_millis(120);
+const POST_SEND_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct Divoom {
     stream: Option<Stream>,
     escape: bool,
+    timeout: Duration,
 }
 
 pub enum Target {
@@ -41,7 +43,11 @@ impl Divoom {
                 Target::Serial { path } => transport::connect_serial(&path, timeout)?,
             })
         };
-        Ok(Self { stream, escape })
+        Ok(Self {
+            stream,
+            escape,
+            timeout,
+        })
     }
 
     pub fn send(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
@@ -49,7 +55,7 @@ impl Divoom {
         match self.stream.as_mut() {
             Some(stream) => {
                 stream.send_all(&frame)?;
-                std::thread::sleep(POST_SEND_DELAY);
+                Self::wait_for_firmware(stream, self.timeout);
                 Ok(())
             }
             None => {
@@ -62,6 +68,27 @@ impl Divoom {
                 Ok(())
             }
         }
+    }
+
+    /// Best-effort short read so the Evo finishes processing before disconnect.
+    /// Failures here are ignored: many commands (e.g. view changes) send no reply.
+    fn wait_for_firmware(stream: &mut Stream, timeout: Duration) {
+        if stream.set_read_timeout(POST_SEND_READ_TIMEOUT).is_err() {
+            return;
+        }
+        let mut buf = [0u8; 1024];
+        for _ in 0..4 {
+            match stream.recv_some(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf[..n].contains(&protocol::END) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stream.set_read_timeout(timeout);
     }
 
     /// Send a command and return the raw reply bytes read within the timeout window.
@@ -114,6 +141,20 @@ impl Divoom {
         let mut payload = vec![view];
         payload.extend_from_slice(args);
         self.send(protocol::CMD_SET_VIEW, &payload)
+    }
+
+    /// Switch to the VJ effects channel with effect 0..=15 (node-divoom-timebox-evo
+    /// `VJEffectType`: 0 = Sparkles, 1 = Lava, ... 15 = RainbowShapes).
+    pub fn set_vj(&mut self, effect: u8) -> Result<()> {
+        self.send(protocol::CMD_SET_VIEW, &vj_payload(effect.min(15)))
+    }
+
+    /// Switch to the scoreboard channel (`45 06 00 RRRR BBBB`, scores 0..=999 LSB first).
+    pub fn set_scoreboard(&mut self, red: u16, blue: u16) -> Result<()> {
+        self.send(
+            protocol::CMD_SET_VIEW,
+            &scoreboard_payload(red.min(999), blue.min(999)),
+        )
     }
 
     /// Send the complete light view payload (`0x45`) directly.
@@ -183,6 +224,25 @@ pub fn light_payload(r: u8, g: u8, b: u8, brightness: u8, effect: u8, power: boo
     ]
 }
 
+/// `0x45` payload for the VJ effects channel: `[0x03, effect]`.
+pub fn vj_payload(effect: u8) -> [u8; 2] {
+    [0x03, effect.min(15)]
+}
+
+/// `0x45` payload for the scoreboard channel: `[0x06, 0x00, red_lo, red_hi, blue_lo, blue_hi]`.
+pub fn scoreboard_payload(red: u16, blue: u16) -> [u8; 6] {
+    let red = red.min(999);
+    let blue = blue.min(999);
+    [
+        0x06,
+        0x00,
+        (red & 0xff) as u8,
+        (red >> 8) as u8,
+        (blue & 0xff) as u8,
+        (blue >> 8) as u8,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +280,24 @@ mod tests {
         assert_eq!(
             frame(0x45, &p),
             "01 0d 00 45 01 0a 14 1e 64 00 01 00 00 00 f4 00 02"
+        );
+    }
+
+    #[test]
+    fn vj_frame() {
+        assert_eq!(frame(0x45, &vj_payload(0)), "01 05 00 45 03 00 4d 00 02");
+        assert_eq!(frame(0x45, &vj_payload(15)), "01 05 00 45 03 0f 5c 00 02");
+    }
+
+    #[test]
+    fn scoreboard_frame() {
+        assert_eq!(
+            frame(0x45, &scoreboard_payload(0, 0)),
+            "01 09 00 45 06 00 00 00 00 00 54 00 02"
+        );
+        assert_eq!(
+            frame(0x45, &scoreboard_payload(12, 34)),
+            "01 09 00 45 06 00 0c 00 22 00 82 00 02"
         );
     }
 }

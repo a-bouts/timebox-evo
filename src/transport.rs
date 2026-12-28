@@ -5,6 +5,7 @@ use std::time::Duration;
 pub trait Io {
     fn send_all(&mut self, data: &[u8]) -> Result<()>;
     fn recv_some(&mut self, buf: &mut [u8]) -> Result<usize>;
+    fn set_read_timeout(&mut self, timeout: Duration) -> Result<()>;
 }
 
 pub enum Stream {
@@ -27,6 +28,14 @@ impl Io for Stream {
             Stream::Serial(s) => s.recv_some(buf),
             #[cfg(target_os = "linux")]
             Stream::Rfcomm(s) => s.recv_some(buf),
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        match self {
+            Stream::Serial(s) => s.set_read_timeout(timeout),
+            #[cfg(target_os = "linux")]
+            Stream::Rfcomm(s) => s.set_read_timeout(timeout),
         }
     }
 }
@@ -105,6 +114,22 @@ impl SerialStream {
         }
         Ok(n as usize)
     }
+
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        let ds = (timeout.as_millis() / 100).clamp(1, 255) as u8;
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(self.fd, &mut tio) != 0 {
+                return Err(anyhow!("tcgetattr failed: {}", io::Error::last_os_error()));
+            }
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = ds;
+            if libc::tcsetattr(self.fd, libc::TCSANOW, &tio) != 0 {
+                return Err(anyhow!("tcsetattr failed: {}", io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SerialStream {
@@ -149,66 +174,32 @@ pub struct RfcommStream {
 #[cfg(target_os = "linux")]
 impl RfcommStream {
     pub fn connect(mac: &str, channel: u8, timeout: Duration) -> Result<Self> {
-        const AF_BLUETOOTH: libc::c_int = 31;
-        const BTPROTO_RFCOMM: libc::c_int = 3;
-        const SOCK_STREAM: libc::c_int = 1;
-        #[repr(C)]
-        struct SockaddrRc {
-            rc_family: libc::sa_family_t,
-            rc_bdaddr: [u8; 6],
-            rc_channel: u8,
-        }
+        // Timebox Evo's SPP link is unreliable on a fresh connection: the first attempt
+        // often fails (or drops while displaying the Bluetooth logo), and a retry succeeds.
+        const ATTEMPTS: usize = 3;
+        const RETRY_DELAY: Duration = Duration::from_millis(150);
+        const SETTLE_DELAY: Duration = Duration::from_millis(400);
 
-        let addr = parse_mac(mac)?;
-        let fd = unsafe { libc::socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM) };
-        if fd < 0 {
-            return Err(anyhow!("socket() failed: {}", io::Error::last_os_error()));
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            match try_connect(mac, channel, timeout) {
+                Ok(fd) => {
+                    // Give the firmware time to settle the RFCOMM channel before sending.
+                    std::thread::sleep(SETTLE_DELAY);
+                    return Ok(Self { fd });
+                }
+                Err(err) => {
+                    last = Some(err);
+                    std::thread::sleep(RETRY_DELAY);
+                }
+            }
         }
-
-        let tv = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-        };
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &tv as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDTIMEO,
-                &tv as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-
-        let sa = SockaddrRc {
-            rc_family: AF_BLUETOOTH as libc::sa_family_t,
-            rc_bdaddr: addr,
-            rc_channel: channel,
-        };
-        let ret = unsafe {
-            libc::connect(
-                fd,
-                &sa as *const _ as *const libc::sockaddr,
-                std::mem::size_of::<SockaddrRc>() as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            return Err(anyhow!(
-                "connect to {} channel {} failed: {} (is the device paired and on?)",
-                mac,
-                channel,
-                err
-            ));
-        }
-        Ok(Self { fd })
+        Err(anyhow!(
+            "connect to {} channel {} failed: {} (is the device paired and on?)",
+            mac,
+            channel,
+            last.unwrap_or_else(|| io::Error::other("no connection attempt made"))
+        ))
     }
 
     pub fn send_all(&mut self, data: &[u8]) -> Result<()> {
@@ -241,6 +232,90 @@ impl RfcommStream {
         }
         Ok(n as usize)
     }
+
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        set_rcv_timeout(self.fd, timeout)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_rcv_timeout(fd: RawFd, timeout: Duration) -> Result<()> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        return Err(anyhow!(
+            "setsockopt(SO_RCVTIMEO) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_connect(mac: &str, channel: u8, timeout: Duration) -> io::Result<RawFd> {
+    const AF_BLUETOOTH: libc::c_int = 31;
+    const BTPROTO_RFCOMM: libc::c_int = 3;
+    const SOCK_STREAM: libc::c_int = 1;
+    #[repr(C)]
+    struct SockaddrRc {
+        rc_family: libc::sa_family_t,
+        rc_bdaddr: [u8; 6],
+        rc_channel: u8,
+    }
+
+    let addr = parse_mac(mac).map_err(io::Error::other)?;
+    let fd = unsafe { libc::socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    if let Err(err) = set_rcv_timeout(fd, timeout) {
+        unsafe { libc::close(fd) };
+        return Err(io::Error::other(err));
+    }
+
+    let sa = SockaddrRc {
+        rc_family: AF_BLUETOOTH as libc::sa_family_t,
+        rc_bdaddr: addr,
+        rc_channel: channel,
+    };
+    let ret = unsafe {
+        libc::connect(
+            fd,
+            &sa as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrRc>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    Ok(fd)
 }
 
 #[cfg(target_os = "linux")]

@@ -54,8 +54,12 @@ enum Command {
     TimeSync,
     /// Switch display channel/view
     Channel {
-        /// clock, light, vj, lyrics
+        /// clock, light, vj [0-15], scoreboard [RED] [BLUE]
         name: String,
+        /// VJ effect index (0-15) or scoreboard red score (0-999)
+        value: Option<u16>,
+        /// Scoreboard blue score (0-999); requires the red score
+        blue: Option<u16>,
     },
     /// Set light color (RGB 0-255) and switch to light view
     Light {
@@ -84,6 +88,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let timeout = Duration::from_secs(cli.timeout);
 
+    // Validate channel arguments before opening a Bluetooth connection.
+    let channel_action = match &cli.command {
+        Command::Channel { name, value, blue } => Some(prepare_channel(name, *value, *blue)?),
+        _ => None,
+    };
+
     let target = select_target(&cli)?;
     if !cli.dry_run {
         eprintln!("connecting to {}...", target.describe());
@@ -102,13 +112,15 @@ fn main() -> Result<()> {
                 "time synced to {year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} (local)"
             );
         }
-        Command::Channel { name } => {
-            if name.eq_ignore_ascii_case("light") {
-                // The Evo expects the full show_light payload even to switch to the light view.
-                dev.set_light(255, 255, 255, 100, 0, true)?;
-            } else {
-                let (view, args) = parse_channel(&name)?;
-                dev.set_view(view, &args)?;
+        Command::Channel { name, .. } => {
+            match channel_action.expect("channel action validated") {
+                ChannelAction::Clock => dev.set_view(0x00, &[0x00])?,
+                ChannelAction::Light => {
+                    // The Evo expects the full show_light payload even to switch to the light view.
+                    dev.set_light(255, 255, 255, 100, 0, true)?;
+                }
+                ChannelAction::Vj(effect) => dev.set_vj(effect)?,
+                ChannelAction::Scoreboard(red, blue) => dev.set_scoreboard(red, blue)?,
             }
             println!("channel set to {name}");
         }
@@ -170,22 +182,56 @@ fn select_target(cli: &Cli) -> Result<Target> {
     ))
 }
 
-fn parse_channel(name: &str) -> Result<(u8, Vec<u8>)> {
-    let n = name.to_lowercase();
-    match n.as_str() {
-        "clock" | "time" => Ok((0x00, vec![0x00])),
-        "vj" | "effects" => Ok((0x03, vec![0x00])),
-        "lyrics" => Ok((0x06, vec![0x00, 0x00, 0x00, 0x00])),
+enum ChannelAction {
+    Clock,
+    Light,
+    Vj(u8),
+    Scoreboard(u16, u16),
+}
+
+fn prepare_channel(name: &str, value: Option<u16>, blue: Option<u16>) -> Result<ChannelAction> {
+    let no_args = || -> Result<()> {
+        if value.is_some() || blue.is_some() {
+            return Err(anyhow!("channel '{name}' takes no arguments"));
+        }
+        Ok(())
+    };
+
+    match name.to_lowercase().as_str() {
+        "clock" | "time" => {
+            no_args()?;
+            Ok(ChannelAction::Clock)
+        }
+        "light" => {
+            no_args()?;
+            Ok(ChannelAction::Light)
+        }
+        "vj" | "effects" => {
+            if blue.is_some() {
+                return Err(anyhow!("vj takes at most one argument (effect 0-15)"));
+            }
+            let effect = value.unwrap_or(0);
+            if effect > 15 {
+                return Err(anyhow!("VJ effect must be 0-15, got {effect}"));
+            }
+            Ok(ChannelAction::Vj(effect as u8))
+        }
+        "score" | "scoreboard" => {
+            let red = value.unwrap_or(0);
+            let blue = blue.unwrap_or(0);
+            if red > 999 || blue > 999 {
+                return Err(anyhow!("scores must be 0-999"));
+            }
+            Ok(ChannelAction::Scoreboard(red, blue))
+        }
+        "lyrics" => Err(anyhow!(
+            "channel 'lyrics' is not supported: 0x06 is the scoreboard (use 'channel scoreboard [RED] [BLUE]')"
+        )),
         "cloud" => Err(anyhow!(
             "channel 'cloud' requires the Divoom cloud and is not supported locally"
         )),
-        "score" | "scoreboard" => Err(anyhow!(
-            "channel '{}' uses command 0x72 (set tool) and is not implemented yet",
-            name
-        )),
         other => Err(anyhow!(
-            "unknown channel '{}'. Known: clock, light, vj, lyrics",
-            other
+            "unknown channel '{other}'. Known: clock, light, vj [0-15], scoreboard [RED] [BLUE]"
         )),
     }
 }
@@ -255,39 +301,43 @@ fn local_time() -> Result<(u16, u8, u8, u8, u8, u8, u8)> {
 mod tests {
     use super::*;
 
-    fn channel_frame(name: &str) -> String {
-        let (view, args) = parse_channel(name).unwrap();
-        let mut payload = vec![view];
-        payload.extend_from_slice(&args);
-        protocol::encode(protocol::CMD_SET_VIEW, &payload, false)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+    #[test]
+    fn prepare_channel_actions() {
+        assert!(matches!(
+            prepare_channel("clock", None, None).unwrap(),
+            ChannelAction::Clock
+        ));
+        assert!(matches!(
+            prepare_channel("light", None, None).unwrap(),
+            ChannelAction::Light
+        ));
+        assert!(matches!(
+            prepare_channel("vj", None, None).unwrap(),
+            ChannelAction::Vj(0)
+        ));
+        assert!(matches!(
+            prepare_channel("vj", Some(7), None).unwrap(),
+            ChannelAction::Vj(7)
+        ));
+        assert!(matches!(
+            prepare_channel("scoreboard", None, None).unwrap(),
+            ChannelAction::Scoreboard(0, 0)
+        ));
+        assert!(matches!(
+            prepare_channel("scoreboard", Some(12), Some(34)).unwrap(),
+            ChannelAction::Scoreboard(12, 34)
+        ));
     }
 
     #[test]
-    fn channel_clock_frame() {
-        assert_eq!(channel_frame("clock"), "01 05 00 45 00 00 4a 00 02");
-    }
-
-    #[test]
-    fn channel_vj_frame() {
-        assert_eq!(channel_frame("vj"), "01 05 00 45 03 00 4d 00 02");
-    }
-
-    #[test]
-    fn channel_lyrics_frame() {
-        assert_eq!(
-            channel_frame("lyrics"),
-            "01 08 00 45 06 00 00 00 00 53 00 02"
-        );
-    }
-
-    #[test]
-    fn unsupported_channels_are_rejected() {
-        assert!(parse_channel("cloud").is_err());
-        assert!(parse_channel("score").is_err());
-        assert!(parse_channel("unknown").is_err());
+    fn invalid_channel_arguments_are_rejected() {
+        assert!(prepare_channel("vj", Some(16), None).is_err());
+        assert!(prepare_channel("vj", Some(1), Some(2)).is_err());
+        assert!(prepare_channel("scoreboard", Some(1000), None).is_err());
+        assert!(prepare_channel("scoreboard", Some(1), Some(1000)).is_err());
+        assert!(prepare_channel("clock", Some(1), None).is_err());
+        assert!(prepare_channel("lyrics", None, None).is_err());
+        assert!(prepare_channel("cloud", None, None).is_err());
+        assert!(prepare_channel("unknown", None, None).is_err());
     }
 }
