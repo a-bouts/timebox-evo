@@ -50,7 +50,7 @@ Commands:
 
 - `brightness <0-100>` — set display brightness.
 - `time-sync` — sync the device clock to the host local time.
-- `channel <clock|light|visualization [0-255]|vj [0-15]|scoreboard [RED] [BLUE]>` — switch view (`visualization` index 0-255, default 0; `vj` effect 0-15, default 0 = Sparkles; `scoreboard` scores 0-999, default 0 0; `cloud` needs the Divoom cloud).
+- `channel <clock|light|visualization [0-255]|scoreboard [RED] [BLUE]>` — switch view (`visualization` index 0-255, default 0; `scoreboard` scores 0-999, default 0 0; `cloud` needs the Divoom cloud; `vj` / `0x45 0x03` is ignored by the Evo firmware and only available via `raw`).
 - `light <R> <G> <B> [--brightness N]` — set light color (and switch to light view).
 - `raw --cmd <HEX> --payload <HEX...>` — send an arbitrary command (debug).
 

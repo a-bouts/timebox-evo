@@ -54,9 +54,9 @@ enum Command {
     TimeSync,
     /// Switch display channel/view
     Channel {
-        /// clock, light, visualization [0-255], vj [0-15], scoreboard [RED] [BLUE]
+        /// clock, light, visualization [0-255], scoreboard [RED] [BLUE]
         name: String,
-        /// visualization index (0-255), VJ effect (0-15), or scoreboard red score (0-999)
+        /// visualization index (0-255) or scoreboard red score (0-999)
         value: Option<u16>,
         /// Scoreboard blue score (0-999); requires the red score
         blue: Option<u16>,
@@ -120,7 +120,6 @@ fn main() -> Result<()> {
                     dev.set_light(255, 255, 255, 100, 0, true)?;
                 }
                 ChannelAction::Visualization(index) => dev.set_visualization(index)?,
-                ChannelAction::Vj(effect) => dev.set_vj(effect)?,
                 ChannelAction::Scoreboard(red, blue) => dev.set_scoreboard(red, blue)?,
             }
             println!("channel set to {name}");
@@ -187,7 +186,6 @@ enum ChannelAction {
     Clock,
     Light,
     Visualization(u8),
-    Vj(u8),
     Scoreboard(u16, u16),
 }
 
@@ -218,16 +216,9 @@ fn prepare_channel(name: &str, value: Option<u16>, blue: Option<u16>) -> Result<
             }
             Ok(ChannelAction::Visualization(index as u8))
         }
-        "vj" | "effects" => {
-            if blue.is_some() {
-                return Err(anyhow!("vj takes at most one argument (effect 0-15)"));
-            }
-            let effect = value.unwrap_or(0);
-            if effect > 15 {
-                return Err(anyhow!("VJ effect must be 0-15, got {effect}"));
-            }
-            Ok(ChannelAction::Vj(effect as u8))
-        }
+        "vj" | "effects" => Err(anyhow!(
+            "channel 'vj' (0x45 0x03) is not supported by the Timebox Evo firmware; use 'visualization' or raw --cmd 45 --payload '03 XX'"
+        )),
         "score" | "scoreboard" => {
             let red = value.unwrap_or(0);
             let blue = blue.unwrap_or(0);
@@ -243,7 +234,7 @@ fn prepare_channel(name: &str, value: Option<u16>, blue: Option<u16>) -> Result<
             "channel 'cloud' requires the Divoom cloud and is not supported locally"
         )),
         other => Err(anyhow!(
-            "unknown channel '{other}'. Known: clock, light, visualization [0-255], vj [0-15], scoreboard [RED] [BLUE]"
+            "unknown channel '{other}'. Known: clock, light, visualization [0-255], scoreboard [RED] [BLUE]"
         )),
     }
 }
@@ -332,14 +323,6 @@ mod tests {
             ChannelAction::Visualization(7)
         ));
         assert!(matches!(
-            prepare_channel("vj", None, None).unwrap(),
-            ChannelAction::Vj(0)
-        ));
-        assert!(matches!(
-            prepare_channel("vj", Some(7), None).unwrap(),
-            ChannelAction::Vj(7)
-        ));
-        assert!(matches!(
             prepare_channel("scoreboard", None, None).unwrap(),
             ChannelAction::Scoreboard(0, 0)
         ));
@@ -353,8 +336,7 @@ mod tests {
     fn invalid_channel_arguments_are_rejected() {
         assert!(prepare_channel("visualization", Some(256), None).is_err());
         assert!(prepare_channel("visualization", Some(1), Some(2)).is_err());
-        assert!(prepare_channel("vj", Some(16), None).is_err());
-        assert!(prepare_channel("vj", Some(1), Some(2)).is_err());
+        assert!(prepare_channel("vj", None, None).is_err());
         assert!(prepare_channel("scoreboard", Some(1000), None).is_err());
         assert!(prepare_channel("scoreboard", Some(1), Some(1000)).is_err());
         assert!(prepare_channel("clock", Some(1), None).is_err());

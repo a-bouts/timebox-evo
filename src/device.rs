@@ -148,12 +148,6 @@ impl Divoom {
         self.send(protocol::CMD_SET_VIEW, &visualization_payload(index))
     }
 
-    /// Switch to the VJ effects channel with effect 0..=15 (node-divoom-timebox-evo
-    /// `VJEffectType`: 0 = Sparkles, 1 = Lava, ... 15 = RainbowShapes).
-    pub fn set_vj(&mut self, effect: u8) -> Result<()> {
-        self.send(protocol::CMD_SET_VIEW, &vj_payload(effect.min(15)))
-    }
-
     /// Switch to the scoreboard channel (`45 06 00 RRRR BBBB`, scores 0..=999 LSB first).
     pub fn set_scoreboard(&mut self, red: u16, blue: u16) -> Result<()> {
         self.send(
@@ -234,11 +228,6 @@ pub fn visualization_payload(index: u8) -> [u8; 2] {
     [0x04, index]
 }
 
-/// `0x45` payload for the VJ effects channel: `[0x03, effect]`.
-pub fn vj_payload(effect: u8) -> [u8; 2] {
-    [0x03, effect.min(15)]
-}
-
 /// `0x45` payload for the scoreboard channel: `[0x06, 0x00, red_lo, red_hi, blue_lo, blue_hi]`.
 pub fn scoreboard_payload(red: u16, blue: u16) -> [u8; 6] {
     let red = red.min(999);
@@ -303,12 +292,6 @@ mod tests {
             frame(0x45, &visualization_payload(7)),
             "01 05 00 45 04 07 55 00 02"
         );
-    }
-
-    #[test]
-    fn vj_frame() {
-        assert_eq!(frame(0x45, &vj_payload(0)), "01 05 00 45 03 00 4d 00 02");
-        assert_eq!(frame(0x45, &vj_payload(15)), "01 05 00 45 03 0f 5c 00 02");
     }
 
     #[test]
