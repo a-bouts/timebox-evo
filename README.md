@@ -44,6 +44,7 @@ The GitHub workflow `binary` builds both static binaries (`timebox-evo-linux-amd
 
 ```sh
 timebox-evo [--name <NAME> | --device <PATH> | --mac <ADDR>] [options] <command>
+timebox-evo [--name <NAME> | --device <PATH> | --mac <ADDR>]   # interactive prompt
 timebox-evo --mac <ADDR> --serve [--socket <PATH|tcp://HOST:PORT>] [--keepalive 15]
 ```
 
@@ -82,6 +83,21 @@ timebox-evo channel scoreboard 12 34
 - `--keepalive <SECONDS>` (default `15`, `0` disables) sends `46` (get view) to monitor the link and reconnects automatically on link loss.
 - `--no-serve` forces a direct Bluetooth connection even if a server socket exists; `--dry-run` always bypasses the server.
 - Protocol on the local socket: one command line per connection, response is `OK <text>` or `ERR <message>`.
+
+## Interactive prompt
+
+Running `timebox-evo` without a subcommand opens a prompt where you type plain commands (`help`, `exit`/`quit` to leave). Target flags are given once at launch, and commands are the same lines understood by `--serve` — you can also pipe them from stdin:
+
+```sh
+timebox-evo --mac 11:75:58:AA:BB:CC
+# timebox-evo> brightness 50
+# timebox-evo> clock --24h
+# timebox-evo> exit
+
+printf 'brightness 50\nclock --24h\n' | timebox-evo --mac 11:75:58:AA:BB:CC
+```
+
+If a `--serve` daemon is running, the prompt talks to it (no Bluetooth flags needed at all: just `timebox-evo`).
 
 ## Library
 

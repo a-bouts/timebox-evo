@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 use timebox_evo::device::{self, Divoom, Target};
 use timebox_evo::protocol;
@@ -202,10 +203,17 @@ fn main() -> Result<()> {
             .map(server::parse_endpoint)
             .or_else(Endpoint::auto_detected)
     };
-    let command = cli
-        .command
-        .as_ref()
-        .ok_or_else(|| anyhow!("missing command; see --help"))?;
+    let Some(command) = cli.command.as_ref() else {
+        // No subcommand: open an interactive prompt (or read commands from stdin).
+        // Target flags are supplied once at launch; subsequent lines are plain
+        // commands, identical to the `--serve` socket protocol.
+        let target = if endpoint.is_none() {
+            Some(select_target(&cli)?)
+        } else {
+            None
+        };
+        return interactive(endpoint.as_ref(), target.as_ref(), &cli, timeout);
+    };
     if let Some(endpoint) = endpoint {
         let line = command_line(command);
         let response = server::send_command(&endpoint, &line, timeout)?;
@@ -226,6 +234,76 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_secs(cli.hold));
     }
 
+    Ok(())
+}
+
+/// Interactive prompt / stdin command loop. Reuses the same line format as
+/// `--serve`, so a single connection (direct or via the daemon) serves many
+/// commands without repeating the target flags.
+fn interactive(
+    endpoint: Option<&Endpoint>,
+    target: Option<&Target>,
+    cli: &Cli,
+    timeout: Duration,
+) -> Result<()> {
+    let stdin = io::stdin();
+    let tty = stdin.is_terminal();
+    let mut dev: Option<Divoom> = None;
+
+    if tty {
+        println!("timebox-evo interactive — 'help' for commands, 'exit' to quit");
+    }
+    loop {
+        if tty {
+            print!("timebox-evo> ");
+            io::stdout().flush()?;
+        }
+        let mut line = String::new();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line.to_ascii_lowercase().as_str() {
+            "exit" | "quit" | "q" => break,
+            "help" | "?" => {
+                ServerCommand::command().print_help()?;
+                println!();
+                continue;
+            }
+            _ => {}
+        }
+        let outcome = match endpoint {
+            Some(ep) => server::send_command(ep, line, timeout),
+            None => match parse_command_line(line) {
+                Err(err) => Err(err),
+                Ok(cmd) => {
+                    if dev.is_none() {
+                        let t = target.expect("target required for direct mode");
+                        if !cli.dry_run {
+                            eprintln!("connecting to {}...", t.describe());
+                        }
+                        dev = Some(Divoom::connect(
+                            t.clone(),
+                            cli.escape,
+                            timeout,
+                            cli.dry_run,
+                        )?);
+                    }
+                    execute(dev.as_mut().unwrap(), &cmd)
+                }
+            },
+        };
+        match outcome {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("error: {}", msg.strip_prefix("error: ").unwrap_or(&msg));
+            }
+        }
+    }
     Ok(())
 }
 
