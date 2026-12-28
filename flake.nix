@@ -30,8 +30,18 @@
           platforms = platforms.linux ++ platforms.darwin;
         };
       };
+
+      container = pkgs.dockerTools.buildLayeredImage {
+        name = "timebox-evo";
+        tag = "latest";
+        contents = [timebox-evo];
+        config = {
+          Entrypoint = ["${timebox-evo}/bin/timebox-evo"];
+          Cmd = ["--help"];
+        };
+      };
     in {
-      inherit timebox-evo;
+      inherit timebox-evo container;
       default = timebox-evo;
     });
 
