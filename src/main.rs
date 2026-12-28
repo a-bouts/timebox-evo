@@ -107,12 +107,9 @@ enum Command {
         /// Clock style (0-15: 0=full screen, 5=analog round)
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
         style: u8,
-        /// Use 24-hour format (sends 0x2d 01)
-        #[arg(long = "24h", conflicts_with = "twelve_hour")]
+        /// Use 24-hour format (default: 12-hour, sends 0x2d 00)
+        #[arg(long = "24h")]
         twenty_four: bool,
-        /// Use 12-hour format (sends 0x2d 00)
-        #[arg(long = "12h")]
-        twelve_hour: bool,
         /// Show weather
         #[arg(long)]
         weather: bool,
@@ -125,12 +122,9 @@ enum Command {
         /// Clock color as three RGB values (R G B)
         #[arg(long, num_args = 3, value_names = ["R", "G", "B"], value_parser = clap::value_parser!(u8))]
         color: Option<Vec<u8>>,
-        /// Enable the "hot" image slideshow (0x26 01)
-        #[arg(long, conflicts_with = "no_hot")]
-        hot: bool,
-        /// Disable the "hot" image slideshow (0x26 00)
+        /// Enable the "hot" image slideshow (0x26 01; disabled by default)
         #[arg(long)]
-        no_hot: bool,
+        hot: bool,
     },
     /// Configure an alarm slot
     Alarm {
@@ -308,20 +302,15 @@ fn command_line(command: &Command) -> String {
         Command::Clock {
             style,
             twenty_four,
-            twelve_hour,
             weather,
             temp,
             calendar,
             color,
             hot,
-            no_hot,
         } => {
             let mut line = format!("clock --style {style}");
             if *twenty_four {
                 line.push_str(" --24h");
-            }
-            if *twelve_hour {
-                line.push_str(" --12h");
             }
             if *weather {
                 line.push_str(" --weather");
@@ -337,9 +326,6 @@ fn command_line(command: &Command) -> String {
             }
             if *hot {
                 line.push_str(" --hot");
-            }
-            if *no_hot {
-                line.push_str(" --no-hot");
             }
             line
         }
@@ -428,58 +414,30 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
         Command::Clock {
             style,
             twenty_four,
-            twelve_hour,
             weather,
             temp,
             calendar,
             color,
             hot,
-            no_hot,
         } => {
-            // 0x2d is what actually switches 12/24h on the Evo; without an explicit
-            // flag the device keeps its current mode (byte 1 of 0x45 stays 0).
-            let time_type = if *twenty_four {
-                Some(true)
-            } else if *twelve_hour {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(twenty_four) = time_type {
-                dev.send_without_confirm(
-                    protocol::CMD_SET_TIME_TYPE,
-                    &device::time_type_payload(twenty_four),
-                )?;
-            }
+            // All clock flags follow "present = enabled, absent = disabled":
+            // send 0x2d and 0x26 explicitly so stale device settings are cleared.
+            dev.send_without_confirm(
+                protocol::CMD_SET_TIME_TYPE,
+                &device::time_type_payload(*twenty_four),
+            )?;
             let rgb = color.as_ref().map(|c| [c[0], c[1], c[2]]);
             dev.send(
                 protocol::CMD_SET_VIEW,
-                &device::clock_payload(
-                    *style,
-                    time_type.unwrap_or(false),
-                    *weather,
-                    *temp,
-                    *calendar,
-                    rgb,
-                ),
+                &device::clock_payload(*style, *twenty_four, *weather, *temp, *calendar, rgb),
             )?;
-            // 0x26 toggles the "hot" slideshow independently of 0x45.
-            let hot_mode = if *hot {
-                Some(true)
-            } else if *no_hot {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(enabled) = hot_mode {
-                dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(enabled))?;
-                dev.ping()?;
-            }
-            Ok(match time_type {
-                Some(true) => format!("clock set to style {style} (24-hour)"),
-                Some(false) => format!("clock set to style {style} (12-hour)"),
-                None => format!("clock set to style {style}"),
-            })
+            dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(*hot))?;
+            dev.ping()?;
+            Ok(format!(
+                "clock set to style {style} ({}-hour, hot={})",
+                if *twenty_four { 24 } else { 12 },
+                hot
+            ))
         }
         Command::Alarm {
             slot,
@@ -787,8 +745,7 @@ mod tests {
                 "raw --cmd 45 --payload \"04 00\"",
             ),
             ("clock", "clock --style 0"),
-            ("clock --12h", "clock --style 0 --12h"),
-            ("clock --no-hot", "clock --style 0 --no-hot"),
+            ("clock --style 0 --24h --hot", "clock --style 0 --24h --hot"),
             (
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
@@ -806,8 +763,6 @@ mod tests {
         assert!(parse_command_line("channel vj").is_err());
         assert!(parse_command_line("raw --cmd zz").is_err());
         assert!(parse_command_line("clock --style 16").is_err());
-        assert!(parse_command_line("clock --12h --24h").is_err());
-        assert!(parse_command_line("clock --hot --no-hot").is_err());
         assert!(parse_command_line("alarm --time 25:00").is_err());
         assert!(parse_command_line("alarm --weekdays foo").is_err());
         assert!(parse_command_line("alarm --frequency 250").is_err());
