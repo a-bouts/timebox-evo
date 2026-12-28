@@ -1,9 +1,9 @@
 [package]
-name = "divoom-cli"
+name = "timebox-evo"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Local CLI to configure a Divoom Timebox Evo over Bluetooth (RFCOMM), no cloud"
+description = "Local control library and CLI for the Divoom Timebox Evo over Bluetooth (no cloud)"
 publish = false
 
 [dependencies]

@@ -1,8 +1,9 @@
-# divoom-cli
+# timebox-evo
 
-Small local CLI to configure a **Divoom Timebox Evo** over Bluetooth (Classic RFCOMM / serial profile). No cloud.
+Local control library and CLI for the **Divoom Timebox Evo** over Bluetooth (Classic RFCOMM / serial profile). No cloud.
 
-> Status: minimal MVP (brightness, time sync, channel switch, light color, raw command).
+> Unofficial project, not affiliated with or endorsed by Divoom. Protocol framing and payloads are inspired by `hass-divoom` and `node-divoom-timebox-evo`.
+> Status: minimal MVP (brightness, time sync, channel switch, light color, raw command). Designed to grow into a library + CLI + optional server.
 
 ## Requirements
 
@@ -29,14 +30,14 @@ nix develop -c cargo run -- --mac 11:75:58:AA:BB:CC brightness 50
 Or build a release binary:
 
 ```sh
-nix build .#divoom-cli
-./result/bin/divoom-cli --name "Timebox-Evo" time-sync
+nix build .#timebox-evo
+./result/bin/timebox-evo --name "Timebox-Evo" time-sync
 ```
 
 ## Usage
 
 ```sh
-divoom-cli --name <NAME> [--escape] [--timeout 5] <command>
+timebox-evo --name <NAME> [--escape] [--timeout 5] <command>
 ```
 
 Target selection (one of):
@@ -52,6 +53,23 @@ Commands:
 - `channel <clock|light|cloud|vj|score|lyrics>` — switch view.
 - `light <R> <G> <B> [--brightness N]` — set light color (and switch to light view).
 - `raw --cmd <HEX> --payload <HEX...>` — send an arbitrary command (debug).
+
+## Library
+
+The `timebox_evo` crate exposes `protocol`, `device`, `resolve` and `transport` modules, so a future server or GUI can reuse the same command builders:
+
+```rust
+use std::time::Duration;
+use timebox_evo::device::{Divoom, Target};
+
+let mut dev = Divoom::connect(
+    Target::Serial { path: "/dev/cu.Timebox-Evo-SerialPort".into() },
+    false,
+    Duration::from_secs(5),
+    false,
+)?;
+dev.set_brightness(50)?;
+```
 
 ## Notes
 

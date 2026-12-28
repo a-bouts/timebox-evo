@@ -1,5 +1,5 @@
 {
-  description = "Local CLI to configure a Divoom Timebox Evo over Bluetooth (no cloud)";
+  description = "Local control library and CLI for the Divoom Timebox Evo over Bluetooth (no cloud)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -18,21 +18,21 @@
         in
           !(builtins.elem name ["target" "result" "result-bin" ".direnv"]);
       };
-      divoom-cli = pkgs.rustPlatform.buildRustPackage {
-        pname = "divoom-cli";
+      timebox-evo = pkgs.rustPlatform.buildRustPackage {
+        pname = "timebox-evo";
         version = "0.1.0";
         inherit src;
         cargoLock.lockFile = ./Cargo.lock;
         meta = with pkgs.lib; {
-          description = "Local CLI for Divoom Timebox Evo (Bluetooth, no cloud)";
-          mainProgram = "divoom-cli";
+          description = "Local control library and CLI for the Divoom Timebox Evo (Bluetooth, no cloud)";
+          mainProgram = "timebox-evo";
           license = licenses.mit;
           platforms = platforms.linux ++ platforms.darwin;
         };
       };
     in {
-      inherit divoom-cli;
-      default = divoom-cli;
+      inherit timebox-evo;
+      default = timebox-evo;
     });
 
     devShells = forAllSystems (pkgs: {
@@ -49,7 +49,7 @@
     });
 
     checks = forAllSystems (pkgs: {
-      default = self.packages.${pkgs.system}.divoom-cli;
+      default = self.packages.${pkgs.system}.timebox-evo;
     });
   };
 }

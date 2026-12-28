@@ -1,16 +1,13 @@
-mod device;
-mod protocol;
-mod resolve;
-mod transport;
-
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use device::{Divoom, Target};
 use std::time::Duration;
+use timebox_evo::device::{Divoom, Target};
+use timebox_evo::protocol;
+use timebox_evo::resolve;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "divoom-cli",
+    name = "timebox-evo",
     about = "Local CLI for Divoom Timebox Evo (Bluetooth, no cloud)"
 )]
 struct Cli {
