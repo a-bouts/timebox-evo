@@ -1,13 +1,14 @@
 use crate::protocol;
 use crate::transport::{self, Io, Stream};
 use anyhow::Result;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Short read window after sending a frame: keeps the RFCOMM channel open until the
-/// firmware has processed the command (and lets us consume any acknowledgement/status).
-/// Closing the socket immediately after a view change can leave the Evo on the
-/// Bluetooth logo until reboot.
-const POST_SEND_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// After sending a command we immediately query the state (`46`) and wait for its
+/// acknowledgement (`04 46 55 ...`). This keeps the RFCOMM channel open until the
+/// firmware has finished processing the command; closing it earlier can leave the
+/// Evo stuck on the Bluetooth logo on a view change.
+const CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
+const CONFIRM_READ_STEP: Duration = Duration::from_millis(100);
 
 pub struct Divoom {
     stream: Option<Stream>,
@@ -51,13 +52,17 @@ impl Divoom {
     }
 
     pub fn send(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
+        self.send_frame(cmd, payload)?;
+        if let Some(stream) = self.stream.as_mut() {
+            Self::confirm_with_state(stream, self.timeout);
+        }
+        Ok(())
+    }
+
+    fn send_frame(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
         let frame = protocol::encode(cmd, payload, self.escape);
         match self.stream.as_mut() {
-            Some(stream) => {
-                stream.send_all(&frame)?;
-                Self::wait_for_firmware(stream, self.timeout);
-                Ok(())
-            }
+            Some(stream) => stream.send_all(&frame),
             None => {
                 let hex: String = frame
                     .iter()
@@ -70,18 +75,26 @@ impl Divoom {
         }
     }
 
-    /// Best-effort short read so the Evo finishes processing before disconnect.
-    /// Failures here are ignored: many commands (e.g. view changes) send no reply.
-    fn wait_for_firmware(stream: &mut Stream, timeout: Duration) {
-        if stream.set_read_timeout(POST_SEND_READ_TIMEOUT).is_err() {
+    /// Send `46` right after a command and wait for the `04 46 55 ...` acknowledgement.
+    /// Best-effort: some firmware/commands never answer, in which case we wait at most
+    /// `CONFIRM_TIMEOUT` before closing the connection.
+    fn confirm_with_state(stream: &mut Stream, timeout: Duration) {
+        let get_view = protocol::encode(protocol::CMD_GET_VIEW, &[], false);
+        if stream.send_all(&get_view).is_err() {
             return;
         }
-        let mut buf = [0u8; 1024];
-        for _ in 0..4 {
-            match stream.recv_some(&mut buf) {
-                Ok(0) => break,
+        if stream.set_read_timeout(CONFIRM_READ_STEP).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + CONFIRM_TIMEOUT.min(timeout);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while Instant::now() < deadline {
+            match stream.recv_some(&mut chunk) {
+                Ok(0) => continue,
                 Ok(n) => {
-                    if buf[..n].contains(&protocol::END) {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if take_state_ack(&mut buf) {
                         break;
                     }
                 }
@@ -92,8 +105,9 @@ impl Divoom {
     }
 
     /// Send a command and return the raw reply bytes read within the timeout window.
+    /// Used by `raw` for diagnostics, without injecting a state query.
     pub fn send_and_read(&mut self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>> {
-        self.send(cmd, payload)?;
+        self.send_frame(cmd, payload)?;
         let mut buf = [0u8; 1024];
         let mut out = Vec::new();
         if self.stream.is_none() {
@@ -223,6 +237,33 @@ pub fn light_payload(r: u8, g: u8, b: u8, brightness: u8, effect: u8, power: boo
     ]
 }
 
+/// Consume complete frames from `buf`; returns true on a `04 46 55 ...` state reply.
+fn take_state_ack(buf: &mut Vec<u8>) -> bool {
+    while let Some(start) = buf.iter().position(|&b| b == protocol::START) {
+        let Some(end_rel) = buf[start + 1..].iter().position(|&b| b == protocol::END) else {
+            if start > 0 {
+                buf.drain(..start);
+            }
+            return false;
+        };
+        let end = start + 1 + end_rel;
+        let frame = &buf[start..=end];
+        let is_state_ack = matches!(
+            protocol::decode(frame),
+            Some((protocol::CMD_RESPONSE, payload))
+                if payload.len() >= 3
+                    && payload[0] == protocol::CMD_GET_VIEW
+                    && payload[1] == protocol::STATUS_ACK
+        );
+        buf.drain(..=end);
+        if is_state_ack {
+            return true;
+        }
+    }
+    buf.clear();
+    false
+}
+
 /// `0x45` payload for the visualization channel: `[0x04, index]`.
 pub fn visualization_payload(index: u8) -> [u8; 2] {
     [0x04, index]
@@ -280,6 +321,26 @@ mod tests {
             frame(0x45, &p),
             "01 0d 00 45 01 0a 14 1e 64 00 01 00 00 00 f4 00 02"
         );
+    }
+
+    #[test]
+    fn state_ack_detection() {
+        let ack = protocol::encode(0x04, &[0x46, 0x55, 0x00, 0x00, 0x64], false);
+        let mut buf = ack.clone();
+        assert!(take_state_ack(&mut buf));
+        assert!(buf.is_empty());
+
+        // Unsolicited status frame before the state reply, with leading noise.
+        let mut buf = vec![0xff, 0x00];
+        buf.extend(protocol::encode(0x04, &[0x31, 0x55, 0x00], false));
+        buf.extend_from_slice(&ack);
+        assert!(take_state_ack(&mut buf));
+        assert!(buf.is_empty());
+
+        // Incomplete frame: keep waiting.
+        let mut buf = ack[..ack.len() - 1].to_vec();
+        assert!(!take_state_ack(&mut buf));
+        assert_eq!(buf.len(), ack.len() - 1);
     }
 
     #[test]

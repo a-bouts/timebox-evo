@@ -10,7 +10,11 @@ pub const END: u8 = 0x02;
 // Command bytes (Timebox Evo / Divoom classic protocol)
 pub const CMD_SET_DATE_TIME: u8 = 0x18;
 pub const CMD_SET_VIEW: u8 = 0x45;
+pub const CMD_GET_VIEW: u8 = 0x46;
 pub const CMD_SET_BRIGHTNESS: u8 = 0x74;
+/// Device reply frame: `04 | command | 55 (ack) | data...`
+pub const CMD_RESPONSE: u8 = 0x04;
+pub const STATUS_ACK: u8 = 0x55;
 
 pub fn checksum(payload: &[u8], cmd: u8) -> u16 {
     let len = (payload.len() as u16) + 3;
