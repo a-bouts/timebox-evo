@@ -125,9 +125,12 @@ enum Command {
         /// Clock color as three RGB values (R G B)
         #[arg(long, num_args = 3, value_names = ["R", "G", "B"], value_parser = clap::value_parser!(u8))]
         color: Option<Vec<u8>>,
-        /// Show the "hot" indicator (0x26)
-        #[arg(long)]
+        /// Enable the "hot" image slideshow (0x26 01)
+        #[arg(long, conflicts_with = "no_hot")]
         hot: bool,
+        /// Disable the "hot" image slideshow (0x26 00)
+        #[arg(long)]
+        no_hot: bool,
     },
     /// Configure an alarm slot
     Alarm {
@@ -311,6 +314,7 @@ fn command_line(command: &Command) -> String {
             calendar,
             color,
             hot,
+            no_hot,
         } => {
             let mut line = format!("clock --style {style}");
             if *twenty_four {
@@ -333,6 +337,9 @@ fn command_line(command: &Command) -> String {
             }
             if *hot {
                 line.push_str(" --hot");
+            }
+            if *no_hot {
+                line.push_str(" --no-hot");
             }
             line
         }
@@ -427,6 +434,7 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
             calendar,
             color,
             hot,
+            no_hot,
         } => {
             // 0x2d is what actually switches 12/24h on the Evo; without an explicit
             // flag the device keeps its current mode (byte 1 of 0x45 stays 0).
@@ -455,8 +463,16 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
                     rgb,
                 ),
             )?;
-            if *hot {
-                dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(true))?;
+            // 0x26 toggles the "hot" slideshow independently of 0x45.
+            let hot_mode = if *hot {
+                Some(true)
+            } else if *no_hot {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(enabled) = hot_mode {
+                dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(enabled))?;
                 dev.ping()?;
             }
             Ok(match time_type {
@@ -772,6 +788,7 @@ mod tests {
             ),
             ("clock", "clock --style 0"),
             ("clock --12h", "clock --style 0 --12h"),
+            ("clock --no-hot", "clock --style 0 --no-hot"),
             (
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
@@ -790,6 +807,7 @@ mod tests {
         assert!(parse_command_line("raw --cmd zz").is_err());
         assert!(parse_command_line("clock --style 16").is_err());
         assert!(parse_command_line("clock --12h --24h").is_err());
+        assert!(parse_command_line("clock --hot --no-hot").is_err());
         assert!(parse_command_line("alarm --time 25:00").is_err());
         assert!(parse_command_line("alarm --weekdays foo").is_err());
         assert!(parse_command_line("alarm --frequency 250").is_err());
