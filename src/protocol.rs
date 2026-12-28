@@ -10,7 +10,6 @@ pub const END: u8 = 0x02;
 // Command bytes (Timebox Evo / Divoom classic protocol)
 pub const CMD_SET_DATE_TIME: u8 = 0x18;
 pub const CMD_SET_VIEW: u8 = 0x45;
-pub const CMD_SET_LIGHT_COLOR: u8 = 0x47;
 pub const CMD_SET_BRIGHTNESS: u8 = 0x74;
 
 pub fn checksum(payload: &[u8], cmd: u8) -> u16 {

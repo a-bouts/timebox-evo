@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::time::Duration;
 
 pub struct Divoom {
-    stream: Stream,
+    stream: Option<Stream>,
     escape: bool,
 }
 
@@ -25,17 +25,34 @@ impl Target {
 }
 
 impl Divoom {
-    pub fn connect(target: Target, escape: bool, timeout: Duration) -> Result<Self> {
-        let stream = match target {
-            Target::Rfcomm { mac, channel } => transport::connect_rfcomm(&mac, channel, timeout)?,
-            Target::Serial { path } => transport::connect_serial(&path, timeout)?,
+    pub fn connect(target: Target, escape: bool, timeout: Duration, dry_run: bool) -> Result<Self> {
+        let stream = if dry_run {
+            None
+        } else {
+            Some(match target {
+                Target::Rfcomm { mac, channel } => {
+                    transport::connect_rfcomm(&mac, channel, timeout)?
+                }
+                Target::Serial { path } => transport::connect_serial(&path, timeout)?,
+            })
         };
         Ok(Self { stream, escape })
     }
 
     pub fn send(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
         let frame = protocol::encode(cmd, payload, self.escape);
-        self.stream.send_all(&frame)
+        match self.stream.as_mut() {
+            Some(stream) => stream.send_all(&frame),
+            None => {
+                let hex: String = frame
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("frame: {hex}");
+                Ok(())
+            }
+        }
     }
 
     /// Send a command and return the raw reply bytes read within the timeout window.
@@ -43,9 +60,12 @@ impl Divoom {
         self.send(cmd, payload)?;
         let mut buf = [0u8; 1024];
         let mut out = Vec::new();
+        if self.stream.is_none() {
+            return Ok(Vec::new());
+        }
         // read a few chunks until we see an END or timeout
         for _ in 0..8 {
-            let n = self.stream.recv_some(&mut buf)?;
+            let n = self.stream.as_mut().unwrap().recv_some(&mut buf)?;
             if n == 0 {
                 if !out.is_empty() {
                     break;
@@ -61,10 +81,10 @@ impl Divoom {
     }
 
     pub fn set_brightness(&mut self, percent: u8) -> Result<()> {
-        let p = percent.min(100);
-        self.send(crate::protocol::CMD_SET_BRIGHTNESS, &[p])
+        self.send(protocol::CMD_SET_BRIGHTNESS, &brightness_payload(percent))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_time(
         &mut self,
         year: u16,
@@ -73,34 +93,124 @@ impl Divoom {
         hour: u8,
         minute: u8,
         second: u8,
+        weekday: u8,
     ) -> Result<()> {
-        // Matches hass-divoom show_datetime:
-        // [year/100%100, year%100, month, day, hour, minute, second, 0x00]
-        let payload = vec![
-            ((year / 100) % 100) as u8,
-            (year % 100) as u8,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            0x00,
-        ];
-        self.send(crate::protocol::CMD_SET_DATE_TIME, &payload)
+        self.send(
+            protocol::CMD_SET_DATE_TIME,
+            &time_payload(year, month, day, hour, minute, second, weekday),
+        )
     }
 
     pub fn set_view(&mut self, view: u8, args: &[u8]) -> Result<()> {
         let mut payload = vec![view];
         payload.extend_from_slice(args);
-        self.send(crate::protocol::CMD_SET_VIEW, &payload)
+        self.send(protocol::CMD_SET_VIEW, &payload)
     }
 
-    pub fn set_light_color(&mut self, r: u8, g: u8, b: u8) -> Result<()> {
-        // set light color command 0x47: [r,g,b]
-        self.send(crate::protocol::CMD_SET_LIGHT_COLOR, &[r, g, b])
+    /// Send the complete light view payload (`0x45`) directly.
+    pub fn set_light(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        brightness: u8,
+        effect: u8,
+        power: bool,
+    ) -> Result<()> {
+        self.send(
+            protocol::CMD_SET_VIEW,
+            &light_payload(r, g, b, brightness, effect, power),
+        )
     }
 
     pub fn raw(&mut self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>> {
         self.send_and_read(cmd, payload)
+    }
+}
+
+/// `0x74` payload: `[brightness 0-100]`.
+pub fn brightness_payload(percent: u8) -> [u8; 1] {
+    [percent.min(100)]
+}
+
+/// `0x18` payload matching hass-divoom `send_datetime`:
+/// `[year%100, year/100, month, day, hour, minute, second, weekday]`
+/// with weekday 0 = Sunday .. 6 = Saturday (`libc::tm.tm_wday`).
+pub fn time_payload(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    weekday: u8,
+) -> [u8; 8] {
+    [
+        (year % 100) as u8,
+        (year / 100) as u8,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        weekday % 7,
+    ]
+}
+
+/// Complete `0x45` payload matching hass-divoom `show_light`:
+/// `[0x01, r, g, b, brightness, effect, power, 0x00, 0x00, 0x00]`.
+pub fn light_payload(r: u8, g: u8, b: u8, brightness: u8, effect: u8, power: bool) -> [u8; 10] {
+    [
+        0x01,
+        r,
+        g,
+        b,
+        brightness,
+        effect,
+        u8::from(power),
+        0x00,
+        0x00,
+        0x00,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(cmd: u8, payload: &[u8]) -> String {
+        protocol::encode(cmd, payload, false)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn brightness_frame() {
+        assert_eq!(
+            frame(0x74, &brightness_payload(50)),
+            "01 04 00 74 32 aa 00 02"
+        );
+    }
+
+    #[test]
+    fn datetime_frame_2026_12_28_monday() {
+        // 2026-12-28 06:31:00, Monday => weekday = 1
+        let p = time_payload(2026, 12, 28, 6, 31, 0, 1);
+        assert_eq!(p, [26, 20, 12, 28, 6, 31, 0, 1]);
+        assert_eq!(
+            frame(0x18, &p),
+            "01 0b 00 18 1a 14 0c 1c 06 1f 00 01 9f 00 02"
+        );
+    }
+
+    #[test]
+    fn light_frame() {
+        let p = light_payload(10, 20, 30, 100, 0, true);
+        assert_eq!(
+            frame(0x45, &p),
+            "01 0d 00 45 01 0a 14 1e 64 00 01 00 00 00 f4 00 02"
+        );
     }
 }

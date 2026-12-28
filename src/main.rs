@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     timeout: u64,
 
+    /// Print the encoded frames without opening the connection
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -84,8 +88,10 @@ fn main() -> Result<()> {
     let timeout = Duration::from_secs(cli.timeout);
 
     let target = select_target(&cli)?;
-    eprintln!("connecting to {}...", target.describe());
-    let mut dev = Divoom::connect(target, cli.escape, timeout)?;
+    if !cli.dry_run {
+        eprintln!("connecting to {}...", target.describe());
+    }
+    let mut dev = Divoom::connect(target, cli.escape, timeout, cli.dry_run)?;
 
     match cli.command {
         Command::Brightness { value } => {
@@ -93,8 +99,8 @@ fn main() -> Result<()> {
             println!("brightness set to {value}%");
         }
         Command::TimeSync => {
-            let (year, month, day, hour, min, sec) = local_time()?;
-            dev.set_time(year, month, day, hour, min, sec)?;
+            let (year, month, day, hour, min, sec, weekday) = local_time()?;
+            dev.set_time(year, month, day, hour, min, sec, weekday)?;
             println!(
                 "time synced to {year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} (local)"
             );
@@ -110,19 +116,8 @@ fn main() -> Result<()> {
             b,
             brightness,
         } => {
-            // switch to light view and set color; brightness via dedicated command
-            dev.set_brightness(brightness)?;
-            // view 0x01 = light (per hass-divoom: show_light sends 0x45 with 0x01 ...)
-            let color = [r, g, b];
-            // Timebox (Evo) uses generic show_light: [0x01, r,g,b, brightness, 0x01 (power on), mode...]
-            let mut args = Vec::new();
-            args.extend_from_slice(&color);
-            args.push(brightness);
-            args.push(0x01); // power on
-            args.push(0x00); // mode/plain
-            dev.set_view(0x01, &args)?;
-            // also send set_light_color for devices that honor it
-            let _ = dev.set_light_color(r, g, b);
+            // hass-divoom show_light: view 0x01 with color, brightness, effect=0, power=on
+            dev.set_light(r, g, b, brightness, 0, true)?;
             println!("light set to rgb({r},{g},{b}) brightness {brightness}%");
         }
         Command::Raw { cmd, payload } => {
@@ -157,7 +152,16 @@ fn select_target(cli: &Cli) -> Result<Target> {
         });
     }
     if let Some(name) = &cli.name {
-        return resolve::resolve_name(name, cli.channel);
+        return match resolve::resolve_name(name, cli.channel) {
+            Ok(target) => Ok(target),
+            Err(err) if cli.dry_run => {
+                eprintln!("dry-run: name resolution skipped ({err})");
+                Ok(Target::Serial {
+                    path: format!("<name:{name}>"),
+                })
+            }
+            Err(err) => Err(err),
+        };
     }
     Err(anyhow!(
         "missing target: provide --name <device-name>, --mac <address> (Linux), or --device <path>"
@@ -219,7 +223,7 @@ fn hex(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-fn local_time() -> Result<(u16, u8, u8, u8, u8, u8)> {
+fn local_time() -> Result<(u16, u8, u8, u8, u8, u8, u8)> {
     unsafe {
         let mut t: libc::time_t = libc::time(std::ptr::null_mut());
         if t == (-1 as libc::time_t) {
@@ -236,6 +240,7 @@ fn local_time() -> Result<(u16, u8, u8, u8, u8, u8)> {
         let hour = tm.tm_hour as u8;
         let min = tm.tm_min as u8;
         let sec = tm.tm_sec as u8;
-        Ok((year, month, day, hour, min, sec))
+        let weekday = tm.tm_wday as u8; // 0 = Sunday .. 6 = Saturday
+        Ok((year, month, day, hour, min, sec, weekday))
     }
 }
