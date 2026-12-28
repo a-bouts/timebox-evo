@@ -107,9 +107,12 @@ enum Command {
         /// Clock style (0-15: 0=full screen, 5=analog round)
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
         style: u8,
-        /// Use 24-hour format (sends 0x2d and sets the 24h flag)
-        #[arg(long = "24h")]
+        /// Use 24-hour format (sends 0x2d 01)
+        #[arg(long = "24h", conflicts_with = "twelve_hour")]
         twenty_four: bool,
+        /// Use 12-hour format (sends 0x2d 00)
+        #[arg(long = "12h")]
+        twelve_hour: bool,
         /// Show weather
         #[arg(long)]
         weather: bool,
@@ -302,6 +305,7 @@ fn command_line(command: &Command) -> String {
         Command::Clock {
             style,
             twenty_four,
+            twelve_hour,
             weather,
             temp,
             calendar,
@@ -311,6 +315,9 @@ fn command_line(command: &Command) -> String {
             let mut line = format!("clock --style {style}");
             if *twenty_four {
                 line.push_str(" --24h");
+            }
+            if *twelve_hour {
+                line.push_str(" --12h");
             }
             if *weather {
                 line.push_str(" --weather");
@@ -414,31 +421,49 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
         Command::Clock {
             style,
             twenty_four,
+            twelve_hour,
             weather,
             temp,
             calendar,
             color,
             hot,
         } => {
-            if *twenty_four {
+            // 0x2d is what actually switches 12/24h on the Evo; without an explicit
+            // flag the device keeps its current mode (byte 1 of 0x45 stays 0).
+            let time_type = if *twenty_four {
+                Some(true)
+            } else if *twelve_hour {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(twenty_four) = time_type {
                 dev.send_without_confirm(
                     protocol::CMD_SET_TIME_TYPE,
-                    &device::time_type_payload(true),
+                    &device::time_type_payload(twenty_four),
                 )?;
             }
             let rgb = color.as_ref().map(|c| [c[0], c[1], c[2]]);
             dev.send(
                 protocol::CMD_SET_VIEW,
-                &device::clock_payload(*style, *twenty_four, *weather, *temp, *calendar, rgb),
+                &device::clock_payload(
+                    *style,
+                    time_type.unwrap_or(false),
+                    *weather,
+                    *temp,
+                    *calendar,
+                    rgb,
+                ),
             )?;
             if *hot {
                 dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(true))?;
                 dev.ping()?;
             }
-            Ok(format!(
-                "clock set to style {style} ({}-hour)",
-                if *twenty_four { 24 } else { 12 }
-            ))
+            Ok(match time_type {
+                Some(true) => format!("clock set to style {style} (24-hour)"),
+                Some(false) => format!("clock set to style {style} (12-hour)"),
+                None => format!("clock set to style {style}"),
+            })
         }
         Command::Alarm {
             slot,
@@ -746,6 +771,7 @@ mod tests {
                 "raw --cmd 45 --payload \"04 00\"",
             ),
             ("clock", "clock --style 0"),
+            ("clock --12h", "clock --style 0 --12h"),
             (
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
@@ -763,6 +789,7 @@ mod tests {
         assert!(parse_command_line("channel vj").is_err());
         assert!(parse_command_line("raw --cmd zz").is_err());
         assert!(parse_command_line("clock --style 16").is_err());
+        assert!(parse_command_line("clock --12h --24h").is_err());
         assert!(parse_command_line("alarm --time 25:00").is_err());
         assert!(parse_command_line("alarm --weekdays foo").is_err());
         assert!(parse_command_line("alarm --frequency 250").is_err());
