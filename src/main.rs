@@ -149,9 +149,6 @@ enum Command {
         /// Trigger mode (raw byte, default 0)
         #[arg(long, default_value_t = 0)]
         trigger: u8,
-        /// FM wake-up frequency in MHz (0-199.9)
-        #[arg(long)]
-        frequency: Option<f32>,
     },
     /// Send a raw command (hex), e.g. --cmd 74 --payload 32
     Raw {
@@ -257,20 +254,12 @@ fn validate_command(command: &Command) -> Result<()> {
         Command::Clock { color: Some(c), .. } if c.len() != 3 => {
             return Err(anyhow!("--color needs three RGB values"));
         }
-        Command::Alarm {
-            time,
-            weekdays,
-            frequency,
-            ..
-        } => {
+        Command::Alarm { time, weekdays, .. } => {
             if let Some(t) = time {
                 parse_hh_mm(t)?;
             }
             if let Some(w) = weekdays {
                 parse_weekdays(w)?;
-            }
-            if let Some(f) = frequency {
-                device::frequency_bytes(*f)?;
             }
         }
         _ => {}
@@ -337,7 +326,6 @@ fn command_line(command: &Command) -> String {
             volume,
             mode,
             trigger,
-            frequency,
         } => {
             let mut line = format!("alarm --slot {slot}");
             if let Some(t) = time {
@@ -357,9 +345,6 @@ fn command_line(command: &Command) -> String {
             }
             if *trigger != 0 {
                 line.push_str(&format!(" --trigger {trigger}"));
-            }
-            if let Some(f) = frequency {
-                line.push_str(&format!(" --frequency {f}"));
             }
             line
         }
@@ -447,7 +432,6 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
             volume,
             mode,
             trigger,
-            frequency,
         } => {
             let (enabled, hour, minute) = match time {
                 Some(t) => {
@@ -461,14 +445,10 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
                 Some(w) => parse_weekdays(w)?,
                 None => 0,
             };
-            let freq = match frequency {
-                Some(f) => device::frequency_bytes(*f)?,
-                None => [0, 0],
-            };
             dev.send(
                 protocol::CMD_SET_ALARM,
                 &device::alarm_payload(
-                    *slot, hour, minute, bits, *mode, *trigger, freq, *volume, enabled,
+                    *slot, hour, minute, bits, *mode, *trigger, *volume, enabled,
                 ),
             )?;
             Ok(if enabled {
@@ -751,8 +731,8 @@ mod tests {
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
             ),
             (
-                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70 --frequency 102.5",
-                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70 --frequency 102.5",
+                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70",
+                "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70",
             ),
             ("alarm --slot 2 --off", "alarm --slot 2 --off"),
         ];
@@ -765,7 +745,6 @@ mod tests {
         assert!(parse_command_line("clock --style 16").is_err());
         assert!(parse_command_line("alarm --time 25:00").is_err());
         assert!(parse_command_line("alarm --weekdays foo").is_err());
-        assert!(parse_command_line("alarm --frequency 250").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::protocol;
 use crate::transport::{self, Io, Stream};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::time::{Duration, Instant};
 
 /// After sending a command we immediately query the state (`46`) and wait for its
@@ -328,20 +328,9 @@ pub fn clock_payload(
     payload
 }
 
-/// FM radio frequency as two bytes matching hass-divoom `_parse_frequency`:
-/// `[v % 100, v / 100]` with `v = round(MHz * 10)`.
-pub fn frequency_bytes(frequency_mhz: f32) -> Result<[u8; 2]> {
-    if !frequency_mhz.is_finite() || !(0.0..=199.9).contains(&frequency_mhz) {
-        return Err(anyhow!(
-            "frequency must be 0..=199.9 MHz, got {frequency_mhz}"
-        ));
-    }
-    let v = (frequency_mhz * 10.0).round() as u16;
-    Ok([(v % 100) as u8, (v / 100) as u8])
-}
-
 /// `0x43` payload matching hass-divoom `show_alarm`:
-/// `[slot, enable, hour, min, weekbits, alarm_mode, trigger_mode, freq_lo, freq_hi, volume]`.
+/// `[slot, enable, hour, min, weekbits, alarm_mode, trigger_mode, 0x00, 0x00, volume]`.
+/// The two FM frequency bytes are always zero (the Evo has no FM radio).
 /// Weekday bits: sun=1, mon=2, tue=4, wed=8, thu=16, fri=32, sat=64.
 #[allow(clippy::too_many_arguments)]
 pub fn alarm_payload(
@@ -351,7 +340,6 @@ pub fn alarm_payload(
     weekdays: u8,
     alarm_mode: u8,
     trigger_mode: u8,
-    frequency: [u8; 2],
     volume: u8,
     enabled: bool,
 ) -> [u8; 10] {
@@ -363,8 +351,8 @@ pub fn alarm_payload(
         weekdays,
         alarm_mode,
         trigger_mode,
-        frequency[0],
-        frequency[1],
+        0x00,
+        0x00,
         volume.min(100),
     ]
 }
@@ -489,26 +477,9 @@ mod tests {
 
     #[test]
     fn alarm_frame() {
-        assert_eq!(frequency_bytes(102.5).unwrap(), [25, 10]);
-        assert_eq!(frequency_bytes(95.5).unwrap(), [55, 9]);
-        assert!(frequency_bytes(200.0).is_err());
-        assert!(frequency_bytes(f32::NAN).is_err());
         assert_eq!(
-            frame(
-                0x43,
-                &alarm_payload(
-                    1,
-                    7,
-                    30,
-                    0x0a,
-                    0,
-                    0,
-                    frequency_bytes(102.5).unwrap(),
-                    70,
-                    true
-                )
-            ),
-            "01 0d 00 43 01 01 07 1e 0a 00 00 19 0a 46 ea 00 02"
+            frame(0x43, &alarm_payload(1, 7, 30, 0x0a, 0, 0, 70, true)),
+            "01 0d 00 43 01 01 07 1e 0a 00 00 00 00 46 c7 00 02"
         );
     }
 }
