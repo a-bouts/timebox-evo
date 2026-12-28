@@ -3,7 +3,7 @@
 Local control library and CLI for the **Divoom Timebox Evo** over Bluetooth (Classic RFCOMM / serial profile). No cloud.
 
 > Unofficial project, not affiliated with or endorsed by Divoom. Protocol framing and payloads are inspired by `hass-divoom` and `node-divoom-timebox-evo`.
-> Status: local CLI + persistent server (brightness, time sync, clock, alarm, channel switch, light color, raw command).
+> Status: local CLI + persistent server (brightness, time sync, clock, alarm, light effects, on/off, channel switch, raw command).
 
 ## Requirements
 
@@ -51,10 +51,11 @@ Commands:
 
 - `brightness <0-100>` — set display brightness.
 - `time-sync` — sync the device clock to the host local time.
-- `clock [--style 0-15] [--24h] [--weather] [--temp] [--calendar] [--color R G B] [--hot]` — configure and show the clock view (`0x45 00 …`, plus `0x2d 01`/`0x2d 00` for 24-hour/12-hour and `0x26 01`/`0x26 00` to enable/disable the "hot" image slideshow animation). Every flag follows "present = enabled, absent = disabled", so omitting `--hot` disables the slideshow and omitting `--24h` switches back to 12-hour. Styles: `0` full screen, `1` rainbow, `2` box, `3` analog square, `4` negative, `5` analog round (for a static clock, use `--style 0`).
+- `clock [--style 0-15] [--24h] [--weather] [--temp] [--calendar] [--color R G B] [--hot] [--temperature °C] [--condition clear|cloudy|thunderstorm|rain|snow|fog]` — configure and show the clock view (`0x45 00 …`, plus `0x2d 01`/`0x2d 00` for 24-hour/12-hour and `0x26 01`/`0x26 00` to enable/disable the "hot" image slideshow animation). Every flag follows "present = enabled, absent = disabled", so omitting `--hot` disables the slideshow and omitting `--24h` switches back to 12-hour. `--temperature` and `--condition` send `0x5f` to display local weather/temperature without the Divoom cloud (omitted values are zeroed). Styles: `0` full screen, `1` rainbow, `2` box, `3` analog square, `4` negative, `5` analog round (for a static clock, use `--style 0`).
 - `alarm --slot 0-2 [--time HH:MM | --off] [--weekdays sun,mon,tue,wed,thu,fri,sat] [--volume 0-100] [--mode N] [--trigger N]` — configure or disable an alarm slot (`0x43`). Weekdays also accept `all`, `weekdays`, `weekend`; bitmask is sun=1 … sat=64. `--mode` / `--trigger` are raw bytes (default `0`, semantics to be confirmed on the Evo); the two FM frequency bytes are always `00 00` (the Evo has no FM radio).
 - `channel <clock|light|visualization [0-255]|scoreboard [RED] [BLUE]>` — switch view (`visualization` index 0-255, default 0; `scoreboard` scores 0-999, default 0 0; `cloud` needs the Divoom cloud; `vj` / `0x45 0x03` is ignored by the Evo firmware and only available via `raw`).
-- `light <R> <G> <B> [--brightness N]` — set light color (and switch to light view).
+- `light <R> <G> <B> [--brightness N] [--effect solid|love|plants|no-mosquito|sleeping|N] [--power on|off]` — set light color, brightness, effect (0-255) and power, and switch to light view.
+- `on` / `off` — turn the display on (light view, 100%, power on) or off (0%, power off).
 - `raw --cmd <HEX> --payload <HEX...>` — send an arbitrary command (debug).
 
 ## Persistent server (`--serve`)

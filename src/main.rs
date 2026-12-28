@@ -72,6 +72,23 @@ struct ServerCommand {
     command: Command,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerState {
+    On,
+    Off,
+}
+
+/// Weather icons for `0x5f` (RomRider PROTOCOL.md).
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum WeatherCondition {
+    Clear = 1,
+    Cloudy = 3,
+    Thunderstorm = 5,
+    Rain = 6,
+    Snow = 8,
+    Fog = 9,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Set global brightness (0-100)
@@ -101,7 +118,17 @@ enum Command {
         /// Brightness percent (0-100)
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
         brightness: u8,
+        /// Light effect: solid, love, plants, no-mosquito, sleeping, or raw 0-255
+        #[arg(long, default_value = "solid", value_parser = parse_light_effect)]
+        effect: u8,
+        /// Power the display on or off
+        #[arg(long, value_enum, default_value_t = PowerState::On)]
+        power: PowerState,
     },
+    /// Turn the display on (ambient light view at 100%)
+    On,
+    /// Turn the display off (ambient light view at 0%, power off)
+    Off,
     /// Configure and show the clock view
     Clock {
         /// Clock style (0-15: 0=full screen, 5=analog round)
@@ -125,6 +152,12 @@ enum Command {
         /// Enable the "hot" image slideshow (0x26 01; disabled by default)
         #[arg(long)]
         hot: bool,
+        /// Local temperature in °C to display on the clock (0x5f, -128..=127)
+        #[arg(long, allow_hyphen_values = true)]
+        temperature: Option<i8>,
+        /// Weather icon to display on the clock (0x5f)
+        #[arg(long, value_enum)]
+        condition: Option<WeatherCondition>,
     },
     /// Configure an alarm slot
     Alarm {
@@ -287,7 +320,20 @@ fn command_line(command: &Command) -> String {
             g,
             b,
             brightness,
-        } => format!("light {r} {g} {b} --brightness {brightness}"),
+            effect,
+            power,
+        } => {
+            let mut line = format!("light {r} {g} {b} --brightness {brightness}");
+            if *effect != 0 {
+                line.push_str(&format!(" --effect {effect}"));
+            }
+            if *power == PowerState::Off {
+                line.push_str(" --power off");
+            }
+            line
+        }
+        Command::On => "on".to_string(),
+        Command::Off => "off".to_string(),
         Command::Clock {
             style,
             twenty_four,
@@ -296,6 +342,8 @@ fn command_line(command: &Command) -> String {
             calendar,
             color,
             hot,
+            temperature,
+            condition,
         } => {
             let mut line = format!("clock --style {style}");
             if *twenty_four {
@@ -315,6 +363,15 @@ fn command_line(command: &Command) -> String {
             }
             if *hot {
                 line.push_str(" --hot");
+            }
+            if let Some(t) = temperature {
+                line.push_str(&format!(" --temperature {t}"));
+            }
+            if let Some(c) = condition {
+                line.push_str(&format!(
+                    " --condition {}",
+                    format!("{c:?}").to_ascii_lowercase()
+                ));
             }
             line
         }
@@ -389,12 +446,24 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
             g,
             b,
             brightness,
+            effect,
+            power,
         } => {
-            // hass-divoom show_light: view 0x01 with color, brightness, effect=0, power=on
-            dev.set_light(*r, *g, *b, *brightness, 0, true)?;
+            // hass-divoom show_light: view 0x01 with color, brightness, effect, power.
+            let powered = *power == PowerState::On;
+            dev.set_light(*r, *g, *b, *brightness, *effect, powered)?;
             Ok(format!(
-                "light set to rgb({r},{g},{b}) brightness {brightness}%"
+                "light set to rgb({r},{g},{b}) brightness {brightness}% effect {effect} power {}",
+                if powered { "on" } else { "off" }
             ))
+        }
+        Command::On => {
+            dev.set_light(1, 1, 1, 100, 0, true)?;
+            Ok("display on".to_string())
+        }
+        Command::Off => {
+            dev.set_light(1, 1, 1, 0, 0, false)?;
+            Ok("display off".to_string())
         }
         Command::Clock {
             style,
@@ -404,6 +473,8 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
             calendar,
             color,
             hot,
+            temperature,
+            condition,
         } => {
             // All clock flags follow "present = enabled, absent = disabled":
             // send 0x2d and 0x26 explicitly so stale device settings are cleared.
@@ -417,6 +488,9 @@ fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
                 &device::clock_payload(*style, *twenty_four, *weather, *temp, *calendar, rgb),
             )?;
             dev.send_without_confirm(protocol::CMD_SET_HOT, &device::hot_payload(*hot))?;
+            if temperature.is_some() || condition.is_some() {
+                dev.set_temp_weather(temperature.unwrap_or(0), condition.map_or(0, |c| c as u8))?;
+            }
             dev.ping()?;
             Ok(format!(
                 "clock set to style {style} ({}-hour, hot={})",
@@ -595,6 +669,20 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
     parts.iter().map(|p| parse_hex_byte(p)).collect()
 }
 
+/// Light effect byte: named values from RomRider PROTOCOL.md, or raw 0-255.
+fn parse_light_effect(s: &str) -> Result<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "solid" => Ok(0),
+        "love" => Ok(1),
+        "plants" => Ok(2),
+        "no-mosquito" | "no_mosquito" => Ok(3),
+        "sleeping" => Ok(4),
+        other => other
+            .parse::<u8>()
+            .with_context(|| format!("invalid light effect '{s}' (use solid, love, plants, no-mosquito, sleeping, or 0-255)")),
+    }
+}
+
 fn parse_hh_mm(s: &str) -> Result<(u8, u8)> {
     let mut parts = s.split(':');
     let hour = parts.next().and_then(|p| p.parse::<u8>().ok());
@@ -721,6 +809,12 @@ mod tests {
                 "light 10 20 30 --brightness 80",
             ),
             (
+                "light 10 20 30 --effect love --power off",
+                "light 10 20 30 --brightness 100 --effect 1 --power off",
+            ),
+            ("on", "on"),
+            ("off", "off"),
+            (
                 "raw --cmd 45 --payload \"04 00\"",
                 "raw --cmd 45 --payload \"04 00\"",
             ),
@@ -729,6 +823,10 @@ mod tests {
             (
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
                 "clock --style 5 --24h --weather --temp --calendar --color 255 0 128 --hot",
+            ),
+            (
+                "clock --weather --temp --temperature -5 --condition rain",
+                "clock --style 0 --weather --temp --temperature -5 --condition rain",
             ),
             (
                 "alarm --slot 1 --time 07:30 --weekdays mon,wed --volume 70",
@@ -743,6 +841,8 @@ mod tests {
         assert!(parse_command_line("channel vj").is_err());
         assert!(parse_command_line("raw --cmd zz").is_err());
         assert!(parse_command_line("clock --style 16").is_err());
+        assert!(parse_command_line("clock --condition storm").is_err());
+        assert!(parse_command_line("light 1 2 3 --effect nope").is_err());
         assert!(parse_command_line("alarm --time 25:00").is_err());
         assert!(parse_command_line("alarm --weekdays foo").is_err());
     }
@@ -760,5 +860,9 @@ mod tests {
         assert_eq!(parse_weekdays("weekend").unwrap(), 0x41);
         assert!(parse_weekdays("").is_err());
         assert!(parse_weekdays("mon,xyz").is_err());
+        assert_eq!(parse_light_effect("solid").unwrap(), 0);
+        assert_eq!(parse_light_effect("no-mosquito").unwrap(), 3);
+        assert_eq!(parse_light_effect("42").unwrap(), 42);
+        assert!(parse_light_effect("256").is_err());
     }
 }

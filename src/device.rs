@@ -204,6 +204,14 @@ impl Divoom {
         )
     }
 
+    /// Set the temperature and weather icon shown by the clock (`0x5f`), locally.
+    pub fn set_temp_weather(&mut self, temperature: i8, condition: u8) -> Result<()> {
+        self.send_without_confirm(
+            protocol::CMD_SET_TEMP_WEATHER,
+            &temp_weather_payload(temperature, condition),
+        )
+    }
+
     /// Send a frame without the `46` state confirmation (used for auxiliary settings
     /// like `0x2d` time-type and `0x26` hot, which are not separately acknowledged).
     pub fn send_without_confirm(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
@@ -291,6 +299,12 @@ fn take_state_ack(buf: &mut Vec<u8>) -> bool {
 /// `0x45` payload for the visualization channel: `[0x04, index]`.
 pub fn visualization_payload(index: u8) -> [u8; 2] {
     [0x04, index]
+}
+
+/// `0x5f` payload: `[temperature °C as i8, weather condition]`.
+/// Conditions (RomRider PROTOCOL.md): 1=clear, 3=cloudy, 5=thunderstorm, 6=rain, 8=snow, 9=fog.
+pub fn temp_weather_payload(temperature: i8, condition: u8) -> [u8; 2] {
+    [temperature as u8, condition]
 }
 
 /// `0x2d` payload: `[0x01]` for 24-hour clock, `[0x00]` for 12-hour.
@@ -473,6 +487,18 @@ mod tests {
             "01 04 00 2d 01 32 00 02"
         );
         assert_eq!(frame(0x26, &hot_payload(false)), "01 04 00 26 00 2a 00 02");
+    }
+
+    #[test]
+    fn temp_weather_frame() {
+        assert_eq!(
+            frame(0x5f, &temp_weather_payload(21, 1)),
+            "01 05 00 5f 15 01 7a 00 02"
+        );
+        assert_eq!(
+            frame(0x5f, &temp_weather_payload(-5, 6)),
+            "01 05 00 5f fb 06 65 01 02"
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub const CMD_SET_TIME_TYPE: u8 = 0x2d;
 pub const CMD_SET_ALARM: u8 = 0x43;
 pub const CMD_SET_VIEW: u8 = 0x45;
 pub const CMD_GET_VIEW: u8 = 0x46;
+pub const CMD_SET_TEMP_WEATHER: u8 = 0x5f;
 pub const CMD_SET_BRIGHTNESS: u8 = 0x74;
 /// Device reply frame: `04 | command | 55 (ack) | data...`
 pub const CMD_RESPONSE: u8 = 0x04;
