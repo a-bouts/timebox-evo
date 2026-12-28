@@ -32,7 +32,13 @@ Or build a release binary:
 ```sh
 nix build .#timebox-evo
 ./result/bin/timebox-evo --name "Timebox-Evo" time-sync
+
+# Fully static musl binary (Linux amd64 / arm64, no runtime dependencies):
+nix build .#timebox-evo-static
+./result/bin/timebox-evo --help
 ```
+
+The GitHub workflow `binary` builds both static binaries (`timebox-evo-linux-amd64`, `timebox-evo-linux-arm64`) on every push/PR and publishes them with `sha256sums.txt` on `v*` tags in GitHub Releases. The `container` workflow still publishes the multi-arch image to GHCR for Kubernetes.
 
 ## Usage
 

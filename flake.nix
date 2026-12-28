@@ -31,6 +31,20 @@
         };
       };
 
+      # Fully static musl binary (Linux only), for distribution outside Nix.
+      timebox-evo-static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+        pname = "timebox-evo";
+        version = "0.1.0";
+        inherit src;
+        cargoLock.lockFile = ./Cargo.lock;
+        meta = with pkgs.lib; {
+          description = "Local control CLI for the Divoom Timebox Evo (static musl)";
+          mainProgram = "timebox-evo";
+          license = licenses.mit;
+          platforms = [ "x86_64-linux" "aarch64-linux" ];
+        };
+      };
+
       container = pkgs.dockerTools.buildLayeredImage {
         name = "timebox-evo";
         tag = "latest";
@@ -43,6 +57,8 @@
     in {
       inherit timebox-evo container;
       default = timebox-evo;
+    } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+      inherit timebox-evo-static;
     });
 
     devShells = forAllSystems (pkgs: {
