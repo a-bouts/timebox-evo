@@ -16,6 +16,7 @@ pub struct Divoom {
     timeout: Duration,
 }
 
+#[derive(Clone)]
 pub enum Target {
     /// Linux RFCOMM by MAC address + channel.
     Rfcomm { mac: String, channel: u8 },
@@ -59,6 +60,18 @@ impl Divoom {
         Ok(())
     }
 
+    /// Request the current state (`46`) and wait for its `04 46 55 ...` acknowledgement.
+    /// Used by the persistent server as a keep-alive / link health check.
+    pub fn ping(&mut self) -> Result<()> {
+        if self.stream.is_some() {
+            self.send_frame(protocol::CMD_GET_VIEW, &[])?;
+            if let Some(stream) = self.stream.as_mut() {
+                Self::wait_for_state_ack(stream, self.timeout);
+            }
+        }
+        Ok(())
+    }
+
     fn send_frame(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
         let frame = protocol::encode(cmd, payload, self.escape);
         match self.stream.as_mut() {
@@ -75,14 +88,10 @@ impl Divoom {
         }
     }
 
-    /// Send `46` right after a command and wait for the `04 46 55 ...` acknowledgement.
+    /// Wait for the `04 46 55 ...` acknowledgement after a command (or after `46`).
     /// Best-effort: some firmware/commands never answer, in which case we wait at most
-    /// `CONFIRM_TIMEOUT` before closing the connection.
-    fn confirm_with_state(stream: &mut Stream, timeout: Duration) {
-        let get_view = protocol::encode(protocol::CMD_GET_VIEW, &[], false);
-        if stream.send_all(&get_view).is_err() {
-            return;
-        }
+    /// `CONFIRM_TIMEOUT` before returning.
+    fn wait_for_state_ack(stream: &mut Stream, timeout: Duration) {
         if stream.set_read_timeout(CONFIRM_READ_STEP).is_err() {
             return;
         }
@@ -102,6 +111,15 @@ impl Divoom {
             }
         }
         let _ = stream.set_read_timeout(timeout);
+    }
+
+    /// Send a command followed immediately by `46` (get state), matching pixel-studio's
+    /// confirmation flow. Kept on the wire until the firmware acknowledges it.
+    fn confirm_with_state(stream: &mut Stream, timeout: Duration) {
+        let get_view = protocol::encode(protocol::CMD_GET_VIEW, &[], false);
+        if stream.send_all(&get_view).is_ok() {
+            Self::wait_for_state_ack(stream, timeout);
+        }
     }
 
     /// Send a command and return the raw reply bytes read within the timeout window.

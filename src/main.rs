@@ -4,6 +4,7 @@ use std::time::Duration;
 use timebox_evo::device::{Divoom, Target};
 use timebox_evo::protocol;
 use timebox_evo::resolve;
+use timebox_evo::server::{self, Endpoint};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -35,14 +36,38 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     timeout: u64,
 
-    /// Keep the connection open for N seconds after the command (avoids the Bluetooth logo)
+    /// Keep the connection open for N seconds after the command (direct mode only)
     #[arg(long, default_value_t = 0)]
     hold: u64,
+
+    /// Local server socket (Unix path or tcp://HOST:PORT) for --serve and client commands
+    #[arg(long, env = "DIVOOM_SOCKET")]
+    socket: Option<String>,
+
+    /// Run a persistent server holding the Bluetooth connection open
+    #[arg(long, default_value_t = false)]
+    serve: bool,
+
+    /// Keep-alive interval in seconds for --serve (0 disables)
+    #[arg(long, default_value_t = 15)]
+    keepalive: u64,
+
+    /// Ignore a running serve daemon and open a direct Bluetooth connection
+    #[arg(long, default_value_t = false)]
+    no_serve: bool,
 
     /// Print the encoded frames without opening the connection
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// Parser for a command line received by `--serve` over the local socket.
+#[derive(Parser, Debug)]
+#[command(name = "timebox-evo", about = "command for a running server")]
+struct ServerCommand {
     #[command(subcommand)]
     command: Command,
 }
@@ -92,32 +117,137 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let timeout = Duration::from_secs(cli.timeout);
 
-    // Validate channel arguments before opening a Bluetooth connection.
-    let channel_action = match &cli.command {
-        Command::Channel { name, value, blue } => Some(prepare_channel(name, *value, *blue)?),
-        _ => None,
+    if cli.serve {
+        let endpoint = cli
+            .socket
+            .as_deref()
+            .map(server::parse_endpoint)
+            .unwrap_or_else(Endpoint::default_unix);
+        let target = select_target(&cli)?;
+        let escape = cli.escape;
+        let dry_run = cli.dry_run;
+        let connector = {
+            let target = target.clone();
+            move || Divoom::connect(target.clone(), escape, timeout, dry_run)
+        };
+        let dev = connector()?;
+        let keepalive = Duration::from_secs(cli.keepalive);
+        let result = server::serve(
+            &endpoint,
+            dev,
+            timeout,
+            keepalive,
+            connector,
+            parse_command_line,
+            |dev, command| execute(dev, &command),
+        );
+        server::cleanup(&endpoint);
+        return result;
+    }
+
+    // Reuse a running server automatically so the RFCOMM link stays connected.
+    let endpoint = if cli.no_serve || cli.dry_run {
+        None
+    } else {
+        cli.socket
+            .as_deref()
+            .map(server::parse_endpoint)
+            .or_else(Endpoint::auto_detected)
     };
+    let command = cli
+        .command
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing command; see --help"))?;
+    if let Some(endpoint) = endpoint {
+        let line = command_line(command);
+        let response = server::send_command(&endpoint, &line, timeout)?;
+        println!("{response}");
+        return Ok(());
+    }
 
     let target = select_target(&cli)?;
     if !cli.dry_run {
         eprintln!("connecting to {}...", target.describe());
     }
     let mut dev = Divoom::connect(target, cli.escape, timeout, cli.dry_run)?;
+    let output = execute(&mut dev, command)?;
+    println!("{output}");
 
-    match cli.command {
+    if cli.hold > 0 && !cli.dry_run {
+        eprintln!("holding connection for {}s...", cli.hold);
+        std::thread::sleep(Duration::from_secs(cli.hold));
+    }
+
+    Ok(())
+}
+
+/// Parse and validate a command line sent to `--serve` (no Bluetooth I/O).
+fn parse_command_line(line: &str) -> Result<Command> {
+    let mut argv = vec!["timebox-evo".to_string()];
+    argv.extend(server::split_args(line));
+    let command = ServerCommand::try_parse_from(argv)
+        .map_err(|err| anyhow!("{err}"))?
+        .command;
+    match &command {
+        Command::Channel { name, value, blue } => {
+            prepare_channel(name, *value, *blue)?;
+        }
+        Command::Raw { cmd, payload } => {
+            parse_hex_byte(cmd)?;
+            parse_hex_bytes(payload)?;
+        }
+        _ => {}
+    }
+    Ok(command)
+}
+
+/// Serialize a CLI command into the single-line format understood by `--serve`.
+fn command_line(command: &Command) -> String {
+    match command {
+        Command::Brightness { value } => format!("brightness {value}"),
+        Command::TimeSync => "time-sync".to_string(),
+        Command::Channel { name, value, blue } => {
+            let mut line = format!("channel {name}");
+            if let Some(v) = value {
+                line.push_str(&format!(" {v}"));
+            }
+            if let Some(b) = blue {
+                line.push_str(&format!(" {b}"));
+            }
+            line
+        }
+        Command::Light {
+            r,
+            g,
+            b,
+            brightness,
+        } => format!("light {r} {g} {b} --brightness {brightness}"),
+        Command::Raw { cmd, payload } => {
+            if payload.is_empty() {
+                format!("raw --cmd {cmd}")
+            } else {
+                format!("raw --cmd {cmd} --payload \"{payload}\"")
+            }
+        }
+    }
+}
+
+/// Execute one command on an open `Divoom` connection and return its output text.
+fn execute(dev: &mut Divoom, command: &Command) -> Result<String> {
+    match command {
         Command::Brightness { value } => {
-            dev.set_brightness(value)?;
-            println!("brightness set to {value}%");
+            dev.set_brightness(*value)?;
+            Ok(format!("brightness set to {value}%"))
         }
         Command::TimeSync => {
             let (year, month, day, hour, min, sec, weekday) = local_time()?;
             dev.set_time(year, month, day, hour, min, sec, weekday)?;
-            println!(
+            Ok(format!(
                 "time synced to {year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} (local)"
-            );
+            ))
         }
-        Command::Channel { name, .. } => {
-            match channel_action.expect("channel action validated") {
+        Command::Channel { name, value, blue } => {
+            match prepare_channel(name, *value, *blue)? {
                 ChannelAction::Clock => dev.set_view(0x00, &[0x00])?,
                 ChannelAction::Light => {
                     // The Evo expects the full show_light payload even to switch to the light view.
@@ -126,7 +256,7 @@ fn main() -> Result<()> {
                 ChannelAction::Visualization(index) => dev.set_visualization(index)?,
                 ChannelAction::Scoreboard(red, blue) => dev.set_scoreboard(red, blue)?,
             }
-            println!("channel set to {name}");
+            Ok(format!("channel set to {name}"))
         }
         Command::Light {
             r,
@@ -135,31 +265,30 @@ fn main() -> Result<()> {
             brightness,
         } => {
             // hass-divoom show_light: view 0x01 with color, brightness, effect=0, power=on
-            dev.set_light(r, g, b, brightness, 0, true)?;
-            println!("light set to rgb({r},{g},{b}) brightness {brightness}%");
+            dev.set_light(*r, *g, *b, *brightness, 0, true)?;
+            Ok(format!(
+                "light set to rgb({r},{g},{b}) brightness {brightness}%"
+            ))
         }
         Command::Raw { cmd, payload } => {
-            let cmd_byte = parse_hex_byte(&cmd)?;
-            let payload_bytes = parse_hex_bytes(&payload)?;
+            let cmd_byte = parse_hex_byte(cmd)?;
+            let payload_bytes = parse_hex_bytes(payload)?;
             let reply = dev.raw(cmd_byte, &payload_bytes)?;
-            println!("sent cmd=0x{cmd_byte:02x} payload={}", hex(&payload_bytes));
+            let mut out = format!("sent cmd=0x{cmd_byte:02x} payload={}", hex(&payload_bytes));
             if reply.is_empty() {
-                println!("reply: (none)");
+                out.push_str("; reply: (none)");
             } else {
-                println!("reply ({} bytes): {}", reply.len(), hex(&reply));
+                out.push_str(&format!("; reply ({} bytes): {}", reply.len(), hex(&reply)));
                 if let Some((rcmd, rpayload)) = protocol::decode(&reply) {
-                    println!("decoded: cmd=0x{rcmd:02x} payload={}", hex(&rpayload));
+                    out.push_str(&format!(
+                        "; decoded: cmd=0x{rcmd:02x} payload={}",
+                        hex(&rpayload)
+                    ));
                 }
             }
+            Ok(out)
         }
     }
-
-    if cli.hold > 0 && !cli.dry_run {
-        eprintln!("holding connection for {}s...", cli.hold);
-        std::thread::sleep(Duration::from_secs(cli.hold));
-    }
-
-    Ok(())
 }
 
 fn select_target(cli: &Cli) -> Result<Target> {
@@ -352,5 +481,29 @@ mod tests {
         assert!(prepare_channel("lyrics", None, None).is_err());
         assert!(prepare_channel("cloud", None, None).is_err());
         assert!(prepare_channel("unknown", None, None).is_err());
+    }
+
+    #[test]
+    fn server_command_lines_roundtrip() {
+        let cases = [
+            ("brightness 50", "brightness 50"),
+            ("time-sync", "time-sync"),
+            ("channel clock", "channel clock"),
+            ("channel scoreboard 12 34", "channel scoreboard 12 34"),
+            (
+                "light 10 20 30 --brightness 80",
+                "light 10 20 30 --brightness 80",
+            ),
+            (
+                "raw --cmd 45 --payload \"04 00\"",
+                "raw --cmd 45 --payload \"04 00\"",
+            ),
+        ];
+        for (line, expected) in cases {
+            let parsed = parse_command_line(line).unwrap();
+            assert_eq!(command_line(&parsed), expected);
+        }
+        assert!(parse_command_line("channel vj").is_err());
+        assert!(parse_command_line("raw --cmd zz").is_err());
     }
 }
