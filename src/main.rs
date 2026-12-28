@@ -54,7 +54,7 @@ enum Command {
     TimeSync,
     /// Switch display channel/view
     Channel {
-        /// clock, light, cloud, vj, score, lyrics
+        /// clock, light, vj, lyrics
         name: String,
     },
     /// Set light color (RGB 0-255) and switch to light view
@@ -103,8 +103,13 @@ fn main() -> Result<()> {
             );
         }
         Command::Channel { name } => {
-            let (view, args) = parse_channel(&name)?;
-            dev.set_view(view, &args)?;
+            if name.eq_ignore_ascii_case("light") {
+                // The Evo expects the full show_light payload even to switch to the light view.
+                dev.set_light(255, 255, 255, 100, 0, true)?;
+            } else {
+                let (view, args) = parse_channel(&name)?;
+                dev.set_view(view, &args)?;
+            }
             println!("channel set to {name}");
         }
         Command::Light {
@@ -169,13 +174,17 @@ fn parse_channel(name: &str) -> Result<(u8, Vec<u8>)> {
     let n = name.to_lowercase();
     match n.as_str() {
         "clock" | "time" => Ok((0x00, vec![0x00])),
-        "light" => Ok((0x01, vec![])),
-        "cloud" => Ok((0x02, vec![])),
         "vj" | "effects" => Ok((0x03, vec![0x00])),
-        "score" | "scoreboard" => Ok((0x06, vec![0x00, 0x00, 0x00, 0x00, 0x00])),
         "lyrics" => Ok((0x06, vec![0x00, 0x00, 0x00, 0x00])),
+        "cloud" => Err(anyhow!(
+            "channel 'cloud' requires the Divoom cloud and is not supported locally"
+        )),
+        "score" | "scoreboard" => Err(anyhow!(
+            "channel '{}' uses command 0x72 (set tool) and is not implemented yet",
+            name
+        )),
         other => Err(anyhow!(
-            "unknown channel '{}'. Known: clock, light, cloud, vj, score, lyrics",
+            "unknown channel '{}'. Known: clock, light, vj, lyrics",
             other
         )),
     }
@@ -239,5 +248,46 @@ fn local_time() -> Result<(u16, u8, u8, u8, u8, u8, u8)> {
         let sec = tm.tm_sec as u8;
         let weekday = tm.tm_wday as u8; // 0 = Sunday .. 6 = Saturday
         Ok((year, month, day, hour, min, sec, weekday))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel_frame(name: &str) -> String {
+        let (view, args) = parse_channel(name).unwrap();
+        let mut payload = vec![view];
+        payload.extend_from_slice(&args);
+        protocol::encode(protocol::CMD_SET_VIEW, &payload, false)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn channel_clock_frame() {
+        assert_eq!(channel_frame("clock"), "01 05 00 45 00 00 4a 00 02");
+    }
+
+    #[test]
+    fn channel_vj_frame() {
+        assert_eq!(channel_frame("vj"), "01 05 00 45 03 00 4d 00 02");
+    }
+
+    #[test]
+    fn channel_lyrics_frame() {
+        assert_eq!(
+            channel_frame("lyrics"),
+            "01 08 00 45 06 00 00 00 00 53 00 02"
+        );
+    }
+
+    #[test]
+    fn unsupported_channels_are_rejected() {
+        assert!(parse_channel("cloud").is_err());
+        assert!(parse_channel("score").is_err());
+        assert!(parse_channel("unknown").is_err());
     }
 }

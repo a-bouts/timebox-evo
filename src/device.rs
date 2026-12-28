@@ -3,6 +3,11 @@ use crate::transport::{self, Io, Stream};
 use anyhow::Result;
 use std::time::Duration;
 
+/// Give the firmware a moment to process a command before the RFCOMM channel closes.
+/// Closing the socket immediately after a view change can leave the Evo stuck on the
+/// Bluetooth logo until reboot.
+const POST_SEND_DELAY: Duration = Duration::from_millis(120);
+
 pub struct Divoom {
     stream: Option<Stream>,
     escape: bool,
@@ -42,7 +47,11 @@ impl Divoom {
     pub fn send(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
         let frame = protocol::encode(cmd, payload, self.escape);
         match self.stream.as_mut() {
-            Some(stream) => stream.send_all(&frame),
+            Some(stream) => {
+                stream.send_all(&frame)?;
+                std::thread::sleep(POST_SEND_DELAY);
+                Ok(())
+            }
             None => {
                 let hex: String = frame
                     .iter()

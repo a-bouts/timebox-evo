@@ -50,7 +50,7 @@ Commands:
 
 - `brightness <0-100>` — set display brightness.
 - `time-sync` — sync the device clock to the host local time.
-- `channel <clock|light|cloud|vj|score|lyrics>` — switch view.
+- `channel <clock|light|vj|lyrics>` — switch view (`cloud` needs the Divoom cloud; `scoreboard` is not implemented yet).
 - `light <R> <G> <B> [--brightness N]` — set light color (and switch to light view).
 - `raw --cmd <HEX> --payload <HEX...>` — send an arbitrary command (debug).
 
